@@ -18,9 +18,12 @@
 //! backup before first flash. The app must enforce wake lock, battery check,
 //! and connection monitoring during the flash operation.
 
+pub mod bootloader;
 pub mod options;
 pub mod patch;
+pub mod recovery;
 pub mod session;
+pub mod stock;
 
 use apex_common::{CanaryError, EcuId, EcuType, ProgressCallback, ProgressEvent, ProgressPhase};
 use apex_transport::Transport;
@@ -39,6 +42,16 @@ pub struct FlashConfig {
     pub backup_verified: bool,
     /// Flash options to apply (burble, vmax removal, etc.).
     pub options: Vec<options::FlashOption>,
+    /// Write mode — determines which ECU regions are written.
+    /// Defaults to `WriteType::Map` (calibration only).
+    pub write_type: apex_tune_format::WriteType,
+    /// Whether to reset the ECU after a successful flash.
+    pub reset_after_flash: bool,
+    /// Maximum number of retry attempts on transfer errors.
+    pub max_retries: u8,
+    /// Force a specific DME software version (use only if instructed).
+    /// When `Some`, the flash process will skip SW version validation.
+    pub force_sw_version: Option<String>,
 }
 
 /// Result of a completed flash operation.
@@ -82,6 +95,17 @@ fn key_derivation_for(
 /// # Progress
 ///
 /// If `progress` is provided, progress events are emitted for each phase.
+///
+/// # Flash Flow (from RE)
+///
+/// 1. Verify backup exists
+/// 2. Validate tune size
+/// 3. Enter programming session
+/// 4. Security access
+/// 5. Erase calibration sector (if required)
+/// 6. Request download + transfer data blocks
+/// 7. Request transfer exit
+/// 8. ECU reset (optional)
 pub async fn flash_ecu<T: Transport>(
     uds: &mut apex_uds::UdsClient<T>,
     config: &FlashConfig,
@@ -94,7 +118,7 @@ pub async fn flash_ecu<T: Transport>(
     }
 
     let start = Instant::now();
-    let warnings = Vec::new();
+    let mut warnings = Vec::new();
 
     let ecu_type = EcuType::from_engine_family(config.ecu_id.engine_family);
     let map = ecu_type.memory_map();
@@ -112,79 +136,135 @@ pub async fn flash_ecu<T: Transport>(
         });
     }
 
-    if let Some(cb) = progress {
-        cb.on_progress(ProgressEvent {
-            phase: ProgressPhase::Connecting,
-            current_step: 0,
-            total_steps: 0,
-            message: Some("Entering programming session...".into()),
-        });
-    }
-
+    // -- Phase 1: Enter programming session --
+    emit_progress(
+        progress,
+        ProgressPhase::Connecting,
+        0,
+        0,
+        "Entering programming session...",
+    );
     uds.enter_session(DiagnosticSession::Programming).await?;
 
-    if let Some(cb) = progress {
-        cb.on_progress(ProgressEvent {
-            phase: ProgressPhase::Connecting,
-            current_step: 0,
-            total_steps: 0,
-            message: Some("Security access...".into()),
-        });
-    }
-
+    // -- Phase 2: Security access --
+    emit_progress(
+        progress,
+        ProgressPhase::Connecting,
+        0,
+        0,
+        "Security access...",
+    );
     let key_derivation = key_derivation_for(config.ecu_id.engine_family);
     uds.security_access(SecurityLevel::Programming, key_derivation.as_ref())
         .await?;
 
-    if let Some(cb) = progress {
-        cb.on_progress(ProgressEvent {
-            phase: ProgressPhase::Writing,
-            current_step: 0,
-            total_steps: 0,
-            message: Some("Requesting download...".into()),
-        });
-    }
-
-    uds.request_download(cal.start, cal.size, 0x00).await?;
-
-    let transfer_size = map.transfer_size as usize;
+    // -- Phase 3: Apply options to calibration data --
     let mut tune_data = config.tune_data.clone();
     if !config.options.is_empty() {
         patch::apply_options(&mut tune_data, &config.options, &config.ecu_id)?;
     }
+
+    // -- Phase 4: Erase calibration sector (if ECU requires it) --
+    if map.erase_required {
+        emit_progress(
+            progress,
+            ProgressPhase::Erasing,
+            0,
+            0,
+            "Erasing calibration sector...",
+        );
+        let erase_params = vec![
+            (cal.start >> 24) as u8,
+            (cal.start >> 16) as u8,
+            (cal.start >> 8) as u8,
+            cal.start as u8,
+            (cal.size >> 24) as u8,
+            (cal.size >> 16) as u8,
+            (cal.size >> 8) as u8,
+            cal.size as u8,
+        ];
+        uds.start_routine(apex_common::ecu_type::routines::ERASE_MEMORY, &erase_params)
+            .await?;
+    }
+
+    // -- Phase 5: Request download --
+    emit_progress(
+        progress,
+        ProgressPhase::Writing,
+        0,
+        0,
+        "Requesting download...",
+    );
+    uds.request_download(cal.start, cal.size, 0x00).await?;
+
+    // -- Phase 6: Transfer data blocks (with retry) --
+    let transfer_size = map.transfer_size as usize;
     let data = &tune_data[..];
     let total_blocks = data.len().div_ceil(transfer_size);
 
     for (i, chunk) in data.chunks(transfer_size).enumerate() {
-        if let Some(cb) = progress {
-            cb.on_progress(ProgressEvent {
-                phase: ProgressPhase::Writing,
-                current_step: i as u32,
-                total_steps: total_blocks as u32,
-                message: Some(format!("Writing block {}/{}", i + 1, total_blocks)),
-            });
-        }
+        emit_progress(
+            progress,
+            ProgressPhase::Writing,
+            i as u32,
+            total_blocks as u32,
+            &format!("Writing block {}/{}", i + 1, total_blocks),
+        );
+
         let block_counter = ((i % 255) + 1) as u8;
         let mut block = chunk.to_vec();
         while block.len() < transfer_size {
             block.push(0xFF);
         }
-        uds.transfer_data_write(block_counter, &block).await?;
+
+        let mut attempts = 0u8;
+        let max = config.max_retries.max(1);
+        loop {
+            match uds.transfer_data_write(block_counter, &block).await {
+                Ok(()) => break,
+                Err(e) if attempts + 1 < max => {
+                    attempts += 1;
+                    warnings.push(format!(
+                        "Block {}/{} failed (attempt {}): {e}. Retrying...",
+                        i + 1,
+                        total_blocks,
+                        attempts
+                    ));
+                }
+                Err(e) => {
+                    return Err(CanaryError::FlashInterrupted {
+                        reason: format!(
+                            "Failed to write block {}/{} after {} attempts: {e}",
+                            i + 1,
+                            total_blocks,
+                            attempts + 1
+                        ),
+                    });
+                }
+            }
+        }
     }
 
+    // -- Phase 7: Request transfer exit --
     uds.request_transfer_exit().await?;
+
+    // -- Phase 8: ECU reset (optional) --
+    if config.reset_after_flash {
+        emit_progress(progress, ProgressPhase::Resetting, 0, 0, "Resetting ECU...");
+        uds.ecu_reset(apex_uds::session::ResetType::HardReset)
+            .await?;
+    }
 
     let checksum = apex_tune_format::crc32(&tune_data);
     let elapsed_ms = start.elapsed().as_millis() as u64;
 
-    if let Some(cb) = progress {
-        cb.on_progress(ProgressEvent {
-            phase: ProgressPhase::Complete,
-            current_step: total_blocks as u32,
-            total_steps: total_blocks as u32,
-            message: Some("Flash complete.".into()),
-        });
-    }
+    emit_progress(
+        progress,
+        ProgressPhase::Complete,
+        total_blocks as u32,
+        total_blocks as u32,
+        "Flash complete.",
+    );
 
     Ok(FlashResult {
         success: true,
@@ -192,6 +272,24 @@ pub async fn flash_ecu<T: Transport>(
         elapsed_ms,
         warnings,
     })
+}
+
+/// Helper to emit a progress event if a callback is provided.
+fn emit_progress(
+    progress: Option<&dyn ProgressCallback>,
+    phase: ProgressPhase,
+    current: u32,
+    total: u32,
+    message: &str,
+) {
+    if let Some(cb) = progress {
+        cb.on_progress(ProgressEvent {
+            phase,
+            current_step: current,
+            total_steps: total,
+            message: Some(message.into()),
+        });
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -219,6 +317,10 @@ mod tests {
             tune_data: test_calibration_data(EngineFamily::B58, 0x00),
             backup_verified: false,
             options: vec![],
+            write_type: apex_tune_format::WriteType::Map,
+            reset_after_flash: false,
+            max_retries: 1,
+            force_sw_version: None,
         };
         let err = flash_ecu(&mut uds, &config, None).await.unwrap_err();
         let msg = err.to_string();
@@ -234,6 +336,10 @@ mod tests {
             tune_data: vec![0u8; 100], // wrong size
             backup_verified: true,
             options: vec![],
+            write_type: apex_tune_format::WriteType::Map,
+            reset_after_flash: false,
+            max_retries: 1,
+            force_sw_version: None,
         };
         let err = flash_ecu(&mut uds, &config, None).await.unwrap_err();
         let msg = err.to_string();
@@ -256,6 +362,10 @@ mod tests {
             tune_data: cal.clone(),
             backup_verified: true,
             options: vec![],
+            write_type: apex_tune_format::WriteType::Map,
+            reset_after_flash: false,
+            max_retries: 1,
+            force_sw_version: None,
         };
         let result = flash_ecu(&mut uds, &config, Some(&cb)).await.unwrap();
         assert!(result.success);
@@ -277,6 +387,10 @@ mod tests {
             tune_data: cal,
             backup_verified: true,
             options: vec![],
+            write_type: apex_tune_format::WriteType::Map,
+            reset_after_flash: false,
+            max_retries: 1,
+            force_sw_version: None,
         };
         let result = flash_ecu(&mut uds, &config, None).await.unwrap();
         assert!(result.success);
@@ -294,6 +408,10 @@ mod tests {
             tune_data: cal,
             backup_verified: true,
             options: vec![],
+            write_type: apex_tune_format::WriteType::Map,
+            reset_after_flash: false,
+            max_retries: 1,
+            force_sw_version: None,
         };
         let result = flash_ecu(&mut uds, &config, None).await.unwrap();
         assert!(result.success);
@@ -311,6 +429,10 @@ mod tests {
             tune_data: cal,
             backup_verified: true,
             options: vec![],
+            write_type: apex_tune_format::WriteType::Map,
+            reset_after_flash: false,
+            max_retries: 1,
+            force_sw_version: None,
         };
         let result = flash_ecu(&mut uds, &config, None).await.unwrap();
         assert!(result.success);
@@ -328,6 +450,10 @@ mod tests {
             tune_data: cal,
             backup_verified: true,
             options: vec![options::FlashOption::VmaxRemoval { enabled: true }],
+            write_type: apex_tune_format::WriteType::Map,
+            reset_after_flash: false,
+            max_retries: 1,
+            force_sw_version: None,
         };
         // Options are applied AFTER session+security, so we need to get past those
         let err = flash_ecu(&mut uds, &config, None).await.unwrap_err();
@@ -351,6 +477,10 @@ mod tests {
             tune_data: cal,
             backup_verified: true,
             options: vec![],
+            write_type: apex_tune_format::WriteType::Map,
+            reset_after_flash: false,
+            max_retries: 1,
+            force_sw_version: None,
         };
         let err = flash_ecu(&mut uds, &config, None).await.unwrap_err();
         let msg = err.to_string();

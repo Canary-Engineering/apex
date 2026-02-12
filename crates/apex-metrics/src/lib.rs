@@ -13,6 +13,7 @@
 //! the `apex-uds` layer.
 
 pub mod channel;
+pub mod channel_import;
 pub mod dtc_service;
 pub mod export;
 pub mod logging;

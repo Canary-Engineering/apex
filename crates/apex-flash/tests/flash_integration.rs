@@ -22,6 +22,10 @@ async fn e2e_flash_b58_with_progress() {
         tune_data: cal.clone(),
         backup_verified: true,
         options: vec![],
+        write_type: apex_tune_format::WriteType::Map,
+        reset_after_flash: false,
+        max_retries: 1,
+        force_sw_version: None,
     };
 
     let result = flash_ecu(&mut uds, &config, Some(&cb)).await.unwrap();
@@ -65,6 +69,10 @@ async fn e2e_flash_validates_tune_then_writes() {
         tune_data: tune.calibration_data.clone(),
         backup_verified: true,
         options: vec![],
+        write_type: apex_tune_format::WriteType::Map,
+        reset_after_flash: false,
+        max_retries: 1,
+        force_sw_version: None,
     };
 
     let result = flash_ecu(&mut uds, &config, None).await.unwrap();
@@ -91,6 +99,10 @@ async fn e2e_flash_apex_container_tune() {
         tune_data: tune.calibration_data,
         backup_verified: true,
         options: vec![],
+        write_type: apex_tune_format::WriteType::Map,
+        reset_after_flash: false,
+        max_retries: 1,
+        force_sw_version: None,
     };
     let result = flash_ecu(&mut uds, &config, None).await.unwrap();
     assert!(result.success);
@@ -120,6 +132,10 @@ async fn e2e_flash_all_engine_families() {
             tune_data: cal,
             backup_verified: true,
             options: vec![],
+            write_type: apex_tune_format::WriteType::Map,
+            reset_after_flash: false,
+            max_retries: 1,
+            force_sw_version: None,
         };
         let result = flash_ecu(&mut uds, &config, None)
             .await

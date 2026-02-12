@@ -5,6 +5,70 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.3.0] - 2026-02-12
+
+### Added
+
+- **`apex-common`** — 4 new modules:
+  - `ecu_status` — 18 ECU status codes (0x00–0x10, 0x80, Unknown) with
+    `is_flashable()` / `is_error()` helpers.
+  - `unlock` — Unlock type detection (`None`, `Basic`, `Bench`, `Plus`,
+    `Corrupted`, `ThirdPartyCorrupted`, `NotRequired`), `UnlockRequirement`,
+    and `unlock_requirement()` per ECU type.
+  - `preflash` — 12 pre-flash condition checks (PPC_01–PPC_12) with
+    `validate_preflash()`, `failure_summary()`, battery voltage constants.
+  - `adaptation` — 12 ECU adaptation types (Idle, Intake, KnockRegulation,
+    LambdaRegulation, LambdaSensors, LoadControl, Throttle, BatteryChange,
+    LTFT, Octane, RailPressure, VANOS), `AdaptationResetConfig/Result`.
+
+- **`apex-uds`** — 1 new module + 8 new `UdsClient` methods:
+  - `coding` module — `CodingData`, `CodingStatus`, coding DIDs.
+  - `ecu_reset()` — ECU reset (0x11) with timeout-tolerant handling.
+  - `tester_present()` / `tester_present_silent()` — session keepalive.
+  - `switch_active_map()` — runtime map switch via RoutineControl.
+  - `stop_routine()` / `request_routine_results()` — full routine lifecycle.
+  - `read_coding()` / `write_coding()` — ECU coding read/write.
+
+- **`apex-flash`** — 3 new modules + major `flash_ecu` overhaul:
+  - `bootloader` — `read_bootloader()`, `write_bootloader()`,
+    `validate_bootloader()`, `BootloaderPhase`, `PatchResult`.
+  - `recovery` — `save_recovery_point()`, `load_recovery_point()`,
+    `clear_recovery_point()`, `has_recovery_point()`, `is_interrupted()`.
+  - `stock` — `generate_stock_bin()`, `generate_stock_apex()` for creating
+    clean stock BIN files from ECU backups.
+  - `flash_ecu()` now includes: erase step before write, block-level retry
+    with configurable `max_retries`, optional ECU reset after flash, write
+    mode selection (`WriteType`), and force SW version override.
+
+- **`apex-metrics`** — 1 new module + 2 rewrites:
+  - `channel_import` — `import_preset()`, `validate_preset_rom()`,
+    `import_user_channels()`, `ChannelPreset` for loading custom channels
+    and tuner logging presets.
+  - `logging` rewritten — `LoggingSession<T>` with start/pause/resume/stop
+    state machine, `poll_once()` polling loop, `export_csv()`,
+    `decode_raw_integer()`.
+  - `dtc_service::reset_adaptations()` now takes `AdaptationResetConfig`
+    and writes per-adaptation DIDs with real mock-tested logic.
+
+- **`apex-tune-format`** — RSA signature verification stubs:
+  - `RsaSignature`, `SignatureVerifyResult`, `verify_rsa_signature()`.
+  - `recalculate_crc()` for post-patch CRC correction.
+
+- **`apex-transport`** — 2 new `ConnectionType` variants:
+  - `Enet` for Ethernet-to-OBD (F/G-series direct TCP).
+  - `LegacyWifi` for deprecated orange WiFi adapters.
+
+- 84 new tests (240 total, up from 156).
+
+### Changed
+
+- `FlashConfig` extended with `write_type`, `reset_after_flash`,
+  `max_retries`, and `force_sw_version` fields.
+- `restore_stock()` now uses `WriteType::StockMap`, enables ECU reset,
+  and retries up to 3 times.
+- Flash erase step is now executed automatically when `erase_required`
+  is set in the ECU memory map (previously skipped).
+
 ## [0.2.0] - 2026-02-11
 
 ### Added

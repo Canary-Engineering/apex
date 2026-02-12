@@ -58,6 +58,12 @@ pub struct AdapterInfo {
 }
 
 /// How the adapter connects to the host device.
+///
+/// From RE — supported cable types:
+/// - WiFi adapter (current, universal)
+/// - ENET cable (Ethernet-to-OBD)
+/// - K+DCAN cable (legacy, limited support)
+/// - Orange WiFi adapter (legacy, limited support)
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ConnectionType {
     /// WiFi connection (e.g., wireless adapter at 192.168.4.1).
@@ -73,6 +79,25 @@ pub enum ConnectionType {
         vendor_id: u16,
         /// USB product ID.
         product_id: u16,
+    },
+    /// ENET (Ethernet-to-OBD) cable connection.
+    ///
+    /// Direct TCP connection to the ECU's diagnostic interface via
+    /// the vehicle's Ethernet port. Used on F/G-series BMWs.
+    Enet {
+        /// IP address of the ECU on the ENET interface.
+        address: IpAddr,
+        /// TCP port number (typically 6801).
+        port: u16,
+    },
+    /// Legacy WiFi adapter (limited support, deprecated).
+    ///
+    /// Orange WiFi adapters are no longer supported for newer engines.
+    LegacyWifi {
+        /// IP address of the legacy adapter.
+        address: IpAddr,
+        /// TCP port number.
+        port: u16,
     },
 }
 
@@ -231,5 +256,33 @@ mod tests {
         let cloned = info.clone();
         assert_eq!(cloned.name, "Test");
         assert_eq!(cloned.firmware_version, None);
+    }
+
+    #[test]
+    fn connection_type_enet() {
+        let enet = ConnectionType::Enet {
+            address: "169.254.0.1".parse().unwrap(),
+            port: 6801,
+        };
+        let debug = format!("{enet:?}");
+        assert!(debug.contains("Enet"));
+        assert!(debug.contains("169.254.0.1"));
+    }
+
+    #[test]
+    fn connection_type_legacy_wifi() {
+        let legacy = ConnectionType::LegacyWifi {
+            address: "192.168.1.100".parse().unwrap(),
+            port: 35000,
+        };
+        let legacy2 = legacy.clone();
+        assert_eq!(legacy, legacy2);
+        assert_ne!(
+            legacy,
+            ConnectionType::Wifi {
+                address: "192.168.1.100".parse().unwrap(),
+                port: 35000,
+            }
+        );
     }
 }

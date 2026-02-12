@@ -6,7 +6,11 @@
 //!
 //! - [`EngineFamily`] and [`EcuId`] for identifying vehicles and ECUs
 //! - [`EcuType`] and [`EcuMemoryMap`] for ECU hardware definitions
+//! - [`EcuStatus`] for ECU operational state
 //! - [`RomInfo`] for ROM metadata
+//! - [`UnlockType`] and [`UnlockRequirement`] for ECU unlock state
+//! - [`PreFlashCondition`] for pre-flash safety checks
+//! - [`AdaptationType`] for ECU learned value categories
 //! - [`ProgressEvent`] for reporting long-operation progress to callers
 //! - Common error types shared across the workspace
 //!
@@ -16,17 +20,28 @@
 //! vehicle ECU software carries inherent risk. The authors are not liable for
 //! any damage to vehicles, ECUs, or other property. Use at your own risk.
 
+pub mod adaptation;
 pub mod ecu;
+pub mod ecu_status;
 pub mod ecu_type;
 pub mod error;
 pub mod multimap;
+pub mod preflash;
 pub mod progress;
+pub mod unlock;
 
+pub use adaptation::{AdaptationResetConfig, AdaptationResetResult, AdaptationType};
 pub use ecu::{EcuId, EngineFamily, Platform, RomInfo};
+pub use ecu_status::EcuStatus;
 pub use ecu_type::{DiagProtocol, EcuMemoryMap, EcuType, MemorySector};
 pub use error::CanaryError;
 pub use multimap::{
     multimap_capability, MapSlot, MapSwitchMethod, MapSwitchRequest, MultiMapCapability,
     MAX_MAP_SLOTS,
 };
+pub use preflash::{
+    default_conditions, validate_preflash, PreFlashCheckResult, PreFlashCondition,
+    PreFlashConditionId, MIN_BATTERY_VOLTAGE, RECOMMENDED_BATTERY_VOLTAGE,
+};
 pub use progress::{ProgressCallback, ProgressEvent, ProgressPhase};
+pub use unlock::{unlock_requirement, UnlockMethod, UnlockRequirement, UnlockType};

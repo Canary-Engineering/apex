@@ -19,14 +19,15 @@
 
 | Crate | Purpose |
 |-------|---------|
-| **apex-common** | Shared types: `EcuType`, `EngineFamily`, `EcuMemoryMap`, errors, progress reporting |
-| **apex-transport** | `Transport` trait: connect, send/receive raw frames; the adapter boundary |
-| **apex-uds** | UDS (ISO 14229): session control, security access (seed/key), data/transfer/DTC |
-| **apex-adapter** | Concrete transports: K+DCAN over FTDI (`serial` feature), WiFi adapter stub |
-| **apex-flash** | Full flash flow: programming session → security access → download → transfer data → exit |
+| **apex-common** | Shared types: `EcuType`, `EngineFamily`, `EcuMemoryMap`, ECU status codes, unlock detection, pre-flash conditions, adaptation types, errors, progress reporting |
+| **apex-transport** | `Transport` trait: connect, send/receive raw frames; the adapter boundary (K+DCAN, WiFi, ENET, LegacyWifi) |
+| **apex-uds** | UDS (ISO 14229): session control, security access (seed/key), data/transfer/DTC, ECU coding, map switching, ECU reset, tester present |
+| **apex-adapter** | Concrete transports: K+DCAN over FTDI (`serial` feature), WiFi, ENET, LegacyWifi stubs |
+| **apex-flash** | Full flash flow: erase → download → transfer → verify; plus bootloader ops, flash recovery, stock file generation |
 | **apex-backup** | ECU backup (request upload + read) and restore (calls flash) |
-| **apex-metrics** | Live monitoring (DIDs), CSV and common log format export, DTC read/clear |
-| **apex-tune-format** | Tune/map binary parsing and validation |
+| **apex-metrics** | Live monitoring (DIDs), data logging sessions, channel/preset import, DTC read/clear, adaptation reset, CSV and `.canarylog` export |
+| **apex-tune-format** | Tune/map binary parsing and validation; raw BIN and APEX container formats; CRC-32, VIN extraction, RSA signature stubs |
+| **apex-test-utils** | Shared testing utilities: `MockTransport`, test fixtures, progress helpers |
 
 All crates depend on **apex-common**. See [ARCHITECTURE.md](ARCHITECTURE.md) for the dependency graph and data flow.
 
@@ -89,7 +90,20 @@ Supported parse paths in `apex-tune-format`:
 
 **DTC and data**
 - **Read/clear DTCs:** `apex_uds::UdsClient::read_dtc_information` and `clear_diagnostic_information`; `apex_metrics::dtc_service::read_all_dtcs` / `clear_all_dtcs` wrap them with response parsing.
-- **Read/write by DID:** `read_data_by_identifier(did)` and `write_data_by_identifier(did, data)` on `UdsClient` for live data and adaptations (adaptations reset procedure is engine-specific and not yet implemented).
+- **Read/write by DID:** `read_data_by_identifier(did)` and `write_data_by_identifier(did, data)` on `UdsClient` for live data and adaptations.
+- **Adaptation reset:** `apex_metrics::dtc_service::reset_adaptations` accepts an `AdaptationResetConfig` (from `apex_common::adaptation`) and writes per-adaptation DIDs for all 12 category types.
+- **ECU coding:** `UdsClient::read_coding()` / `write_coding()` for reading and writing ECU configuration via DIDs.
+- **ECU reset & keepalive:** `UdsClient::ecu_reset()` and `tester_present()` / `tester_present_silent()`.
+- **Map switching:** `UdsClient::switch_active_map(slot)` via UDS RoutineControl.
+
+**Additional capabilities**
+
+- **Bootloader ops:** `apex_flash::bootloader` provides `read_bootloader()`, `write_bootloader()`, and `validate_bootloader()` for low-level ECU bootloader management.
+- **Flash recovery:** `apex_flash::recovery` saves/loads session state so interrupted flashes can be resumed.
+- **Stock file generation:** `apex_flash::stock` generates clean stock BIN or APEX files from ECU backups.
+- **Channel/preset import:** `apex_metrics::channel_import` loads custom monitoring channel definitions and tuner logging presets.
+- **Pre-flash conditions:** `apex_common::preflash` provides 12 safety checks (battery voltage, ignition, immobilizer, etc.) validated before flashing.
+- **Unlock detection:** `apex_common::unlock` detects ECU unlock state and determines required unlock methods per ECU type.
 
 ---
 
@@ -101,7 +115,7 @@ The stack is in place for **bench-unlocked** B58 Gen1 ECUs:
 - CRC 4-byte seed/key (Mg1KeyDerivation, matches community reference)
 - Flow: programming session → security access 0x01/0x02 → request download → transfer data → transfer exit
 
-**You must:** use an ECU that is already bench-unlocked (one-time physical step); use a K+DCAN adapter and build `apex-adapter` with feature `serial` for desktop; ensure a stock backup exists before flashing. An optional **erase** step (UDS RoutineControl 0xFF02) before download is not yet implemented; add it if your ECU requires it.
+**You must:** use an ECU that is already bench-unlocked (one-time physical step); use a K+DCAN adapter and build `apex-adapter` with feature `serial` for desktop; ensure a stock backup exists before flashing. The flash flow now includes an automatic **erase** step (UDS RoutineControl 0xFF02) before download when the ECU memory map requires it, as well as block-level retry and optional ECU reset after flash.
 
 ---
 

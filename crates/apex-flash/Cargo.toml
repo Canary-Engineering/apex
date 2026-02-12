@@ -14,6 +14,7 @@ apex-uds.workspace = true
 apex-tune-format.workspace = true
 tokio.workspace = true
 serde.workspace = true
+serde_json.workspace = true
 thiserror.workspace = true
 bytes.workspace = true
 tracing.workspace = true
@@ -22,4 +23,5 @@ tracing.workspace = true
 tokio-test.workspace = true
 apex-test-utils.workspace = true
 serde_json.workspace = true
+tempfile = "3"
 tokio = { workspace = true, features = ["macros", "rt"] }

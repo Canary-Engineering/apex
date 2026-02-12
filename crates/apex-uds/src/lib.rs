@@ -23,6 +23,7 @@
 //! | 0x19 | ReadDTCInformation | [`dtc`] |
 //! | 0x31 | RoutineControl | [`routine`] |
 
+pub mod coding;
 pub mod data;
 pub mod dtc;
 pub mod keys;
@@ -295,6 +296,119 @@ impl<T: Transport> UdsClient<T> {
         ];
         self.send_request(&req).await?;
         Ok(())
+    }
+
+    /// Reset the ECU (service 0x11).
+    ///
+    /// Used after a successful flash to apply the new calibration.
+    /// The ECU will restart and the diagnostic session will be lost.
+    ///
+    /// **Warning:** After a hard reset, the transport connection may be lost.
+    /// The caller should handle reconnection if needed.
+    pub async fn ecu_reset(&self, reset_type: session::ResetType) -> Result<(), CanaryError> {
+        let req = [0x11u8, reset_type.sub_function()];
+        // Some ECUs don't respond to reset — use send-only with fallback
+        match self.send_request(&req).await {
+            Ok(_) => Ok(()),
+            Err(CanaryError::Timeout { .. }) => {
+                // Expected: ECU resets before it can respond
+                Ok(())
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Send TesterPresent (0x3E) to keep the diagnostic session alive.
+    ///
+    /// Must be sent periodically (typically every 2-3 seconds) during
+    /// extended operations to prevent the ECU from timing out and
+    /// returning to the default session.
+    pub async fn tester_present(&self) -> Result<(), CanaryError> {
+        // 0x3E 0x00 = TesterPresent, suppressPositiveResponse = false
+        let req = [0x3Eu8, 0x00];
+        self.send_request(&req).await?;
+        Ok(())
+    }
+
+    /// Send TesterPresent with positive response suppressed.
+    ///
+    /// Same as [`tester_present`](Self::tester_present) but the ECU won't
+    /// send a positive response. Useful for reducing bus traffic during
+    /// continuous keepalive.
+    pub async fn tester_present_silent(&self) -> Result<(), CanaryError> {
+        // 0x3E 0x80 = TesterPresent, suppressPositiveResponse = true
+        let req = [0x3Eu8, 0x80];
+        self.transport.send(&Bytes::copy_from_slice(&req)).await?;
+        Ok(())
+    }
+
+    /// Start a runtime map switch via UDS RoutineControl (0x31).
+    ///
+    /// Sends StartRoutine with the map switch routine ID and the target
+    /// map slot index as the parameter byte.
+    ///
+    /// The routine ID is currently a placeholder ([`routine::ROUTINE_ID_SET_ACTIVE_MAP`]);
+    /// real values are ROM-specific.
+    pub async fn switch_active_map(&self, slot: u8) -> Result<(), CanaryError> {
+        self.start_routine(routine::ROUTINE_ID_SET_ACTIVE_MAP, &[slot])
+            .await?;
+        Ok(())
+    }
+
+    /// Read ECU coding data.
+    ///
+    /// Returns the raw coding bytes from the coding DID.
+    /// Returns `CodingData { present: false, .. }` if no coding data exists.
+    pub async fn read_coding(&self) -> Result<coding::CodingData, CanaryError> {
+        match self.read_data_by_identifier(coding::CODING_DATA_DID).await {
+            Ok(data) => Ok(coding::CodingData {
+                raw: data.to_vec(),
+                present: true,
+            }),
+            Err(CanaryError::UdsNegativeResponse { nrc: 0x31, .. }) => {
+                // Request out of range = no coding data
+                Ok(coding::CodingData {
+                    raw: Vec::new(),
+                    present: false,
+                })
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Write ECU coding data.
+    ///
+    /// Writes the provided coding bytes to the ECU's coding DID.
+    /// The ECU must be in an extended or programming session.
+    pub async fn write_coding(&self, data: &[u8]) -> Result<coding::CodingStatus, CanaryError> {
+        if data.is_empty() {
+            return Ok(coding::CodingStatus::NoData);
+        }
+        self.write_data_by_identifier(coding::CODING_DATA_DID, data)
+            .await?;
+        Ok(coding::CodingStatus::Success)
+    }
+
+    /// Stop a running UDS routine (0x31 0x02).
+    pub async fn stop_routine(&self, routine_id: u16) -> Result<Bytes, CanaryError> {
+        let req = vec![
+            routine::ROUTINE_CONTROL,
+            routine::STOP_ROUTINE,
+            (routine_id >> 8) as u8,
+            routine_id as u8,
+        ];
+        self.send_request(&req).await
+    }
+
+    /// Request routine results (0x31 0x03).
+    pub async fn request_routine_results(&self, routine_id: u16) -> Result<Bytes, CanaryError> {
+        let req = vec![
+            routine::ROUTINE_CONTROL,
+            0x03u8, // RequestRoutineResults
+            (routine_id >> 8) as u8,
+            routine_id as u8,
+        ];
+        self.send_request(&req).await
     }
 
     /// Get a reference to the underlying transport.

@@ -563,6 +563,94 @@ pub fn validate_vin(
 }
 
 // ---------------------------------------------------------------------------
+// RSA Signature Verification (OTS Maps)
+// ---------------------------------------------------------------------------
+
+/// RSA signature data for OTS (Off-The-Shelf) maps.
+///
+/// OTS maps distributed by flasher vendors carry RSA signatures for
+/// authenticity verification. Custom/tuner maps do NOT have signatures.
+///
+/// From RE: BouncyCastle RSA verification with `SignatureData` / `VerifyData`.
+#[derive(Debug, Clone)]
+pub struct RsaSignature {
+    /// The raw signature bytes (typically 256 bytes for RSA-2048).
+    pub signature: Vec<u8>,
+    /// The public key modulus used for verification.
+    pub modulus: Vec<u8>,
+    /// The public key exponent (typically 65537 / 0x10001).
+    pub exponent: u32,
+}
+
+/// Result of RSA signature verification.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SignatureVerifyResult {
+    /// Signature is valid — map is authentic.
+    Valid,
+    /// Signature is invalid — map has been tampered with.
+    Invalid,
+    /// No signature present (custom/tuner map — verification skipped).
+    NotPresent,
+    /// Verification could not be performed (missing key, unsupported format).
+    Unsupported,
+}
+
+impl std::fmt::Display for SignatureVerifyResult {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Valid => write!(f, "Signature valid"),
+            Self::Invalid => write!(f, "Signature invalid — map may be tampered"),
+            Self::NotPresent => write!(f, "No signature (custom/tuner map)"),
+            Self::Unsupported => write!(f, "Signature verification unsupported"),
+        }
+    }
+}
+
+/// Verify an RSA signature over calibration data.
+///
+/// This implements a basic RSA PKCS#1 v1.5 verification. For OTS maps,
+/// the signature is verified against the calibration data's SHA-256 hash.
+///
+/// # Current Implementation
+///
+/// This is a structural placeholder. Full RSA verification requires:
+/// 1. The vendor's public key (modulus + exponent).
+/// 2. A crypto library for modular exponentiation.
+///
+/// For now, this function:
+/// - Returns `NotPresent` if no signature is provided.
+/// - Returns `Unsupported` for actual signature data (pending crypto lib integration).
+///
+/// Custom/tuner maps skip this check entirely.
+pub fn verify_rsa_signature(
+    _calibration_data: &[u8],
+    signature: Option<&RsaSignature>,
+) -> SignatureVerifyResult {
+    match signature {
+        None => SignatureVerifyResult::NotPresent,
+        Some(_sig) => {
+            // TODO: Integrate a lightweight RSA verification library.
+            // The verification would:
+            // 1. Compute SHA-256 of calibration_data.
+            // 2. RSA-verify: signature^exponent mod modulus == PKCS1-padded-hash.
+            //
+            // For now, we report Unsupported since we don't have the vendor's
+            // public key or a crypto dependency.
+            SignatureVerifyResult::Unsupported
+        }
+    }
+}
+
+/// Recalculate CRC-32 after applying flash options to calibration data.
+///
+/// From RE: `CORRECT_CRC_FAIL` — "Failed to correct the CRC/RSA."
+/// After patching options, the CRC must be recomputed. RSA re-signing
+/// is not possible without the private key (only relevant for OTS maps).
+pub fn recalculate_crc(calibration_data: &[u8]) -> u32 {
+    crc32(calibration_data)
+}
+
+// ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
 
@@ -880,5 +968,42 @@ mod tests {
             ValidationErrorCode::WrongBinSize,
             ValidationErrorCode::WrongCrc
         );
+    }
+
+    #[test]
+    fn verify_rsa_no_signature() {
+        let data = vec![0u8; 100];
+        let result = verify_rsa_signature(&data, None);
+        assert_eq!(result, SignatureVerifyResult::NotPresent);
+    }
+
+    #[test]
+    fn verify_rsa_with_signature_unsupported() {
+        let data = vec![0u8; 100];
+        let sig = RsaSignature {
+            signature: vec![0xAB; 256],
+            modulus: vec![0xCD; 256],
+            exponent: 65537,
+        };
+        let result = verify_rsa_signature(&data, Some(&sig));
+        assert_eq!(result, SignatureVerifyResult::Unsupported);
+    }
+
+    #[test]
+    fn signature_verify_result_display() {
+        assert_eq!(
+            format!("{}", SignatureVerifyResult::Valid),
+            "Signature valid"
+        );
+        assert_eq!(
+            format!("{}", SignatureVerifyResult::NotPresent),
+            "No signature (custom/tuner map)"
+        );
+    }
+
+    #[test]
+    fn recalculate_crc_matches() {
+        let data = vec![0x42u8; 256];
+        assert_eq!(recalculate_crc(&data), crc32(&data));
     }
 }

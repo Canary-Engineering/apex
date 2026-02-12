@@ -116,6 +116,10 @@ pub async fn restore_stock<T: Transport>(
         tune_data: backup.data.clone(),
         backup_verified: true,
         options: vec![],
+        write_type: apex_tune_format::WriteType::StockMap,
+        reset_after_flash: true,
+        max_retries: 3,
+        force_sw_version: None,
     };
     apex_flash::flash_ecu(uds, &config, progress).await?;
     Ok(())

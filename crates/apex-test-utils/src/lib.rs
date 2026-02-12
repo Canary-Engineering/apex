@@ -228,6 +228,8 @@ pub fn script_successful_flash(mock: &MockTransport, engine_family: EngineFamily
     mock.push_ok(&[0x67, 0x01, 0x12, 0x34, 0x56, 0x78]);
     // SecurityAccess SendKey positive response
     mock.push_ok(&[0x67, 0x02]);
+    // Erase memory routine response (RoutineControl positive)
+    mock.push_ok(&[0x71, 0x01, 0xFF, 0x00]);
     // RequestDownload positive response (0x74 + length format)
     mock.push_ok(&[0x74, 0x20, (transfer_size >> 8) as u8, transfer_size as u8]);
     // TransferData blocks

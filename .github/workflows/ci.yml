@@ -36,6 +36,9 @@ jobs:
       - name: Test
         run: cargo test --workspace
 
+      - name: Test (all features)
+        run: cargo test --workspace --all-features
+
       - name: Doc
         run: cargo doc --workspace --no-deps
         env:
