@@ -49,19 +49,19 @@ cargo doc --open   # browse API docs
 
 ## Docs
 
-- `DOCS.md` (index)
+- `docs/README.md` (index)
 - `ARCHITECTURE.md`
-- `SAFETY.md`
-- `FEATURE_FLAGS.md`
-- `LIMITATIONS.md`
-- `TRANSPORT.md`
-- `UDS.md`
-- `FLASHING.md`
-- `BACKUP.md`
-- `TUNE_FORMAT.md`
-- `METRICS.md`
-- `ERRORS.md`
-- `TESTING.md`
+- `docs/SAFETY.md`
+- `docs/FEATURE_FLAGS.md`
+- `docs/LIMITATIONS.md`
+- `docs/TRANSPORT.md`
+- `docs/UDS.md`
+- `docs/FLASHING.md`
+- `docs/BACKUP.md`
+- `docs/TUNE_FORMAT.md`
+- `docs/METRICS.md`
+- `docs/ERRORS.md`
+- `docs/TESTING.md`
 
 ---
 
