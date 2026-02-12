@@ -186,7 +186,7 @@ impl EcuMemoryMap {
 // ---------------------------------------------------------------------------
 
 /// MSD80 (N54) memory sectors.
-static MSD80_SECTORS: &[MemorySector] = &[
+const MSD80_SECTORS: &[MemorySector] = &[
     MemorySector {
         name: "Bootloader",
         start: 0x80_0000,
@@ -218,7 +218,7 @@ pub const MSD80_MEMORY_MAP: EcuMemoryMap = EcuMemoryMap {
 };
 
 /// MSD81 (N54 late) memory sectors.
-static MSD81_SECTORS: &[MemorySector] = &[
+const MSD81_SECTORS: &[MemorySector] = &[
     MemorySector {
         name: "Bootloader",
         start: 0x80_0000,
@@ -250,7 +250,7 @@ pub const MSD81_MEMORY_MAP: EcuMemoryMap = EcuMemoryMap {
 };
 
 /// MEVD17.2 (N55, S55) memory sectors.
-static MEVD172_SECTORS: &[MemorySector] = &[
+const MEVD172_SECTORS: &[MemorySector] = &[
     MemorySector {
         name: "Bootloader",
         start: 0x80_0000,
@@ -282,7 +282,7 @@ pub const MEVD172_MEMORY_MAP: EcuMemoryMap = EcuMemoryMap {
 };
 
 /// MG1 (B58, B48) memory sectors.
-static MG1_SECTORS: &[MemorySector] = &[
+const MG1_SECTORS: &[MemorySector] = &[
     MemorySector {
         name: "Bootloader",
         start: 0x80_0000,
@@ -314,7 +314,7 @@ pub const MG1_MEMORY_MAP: EcuMemoryMap = EcuMemoryMap {
 };
 
 /// MD1 (S58) memory sectors.
-static MD1_SECTORS: &[MemorySector] = &[
+const MD1_SECTORS: &[MemorySector] = &[
     MemorySector {
         name: "Bootloader",
         start: 0x80_0000,

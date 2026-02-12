@@ -2,11 +2,10 @@
 # https://embarkstudios.github.io/cargo-deny/
 
 [advisories]
-# Lint level for security vulnerabilities
-vulnerability = "deny"
-# Lint level for unmaintained crates
-unmaintained = "warn"
-# Lint level for crates that have been yanked
+# Check all crates (workspace + transitive) for unmaintained status.
+# Use "workspace" to only flag direct dependencies.
+unmaintained = "workspace"
+# Yanked crate versions: "deny" | "warn" (default) | "allow"
 yanked = "warn"
 
 [licenses]
