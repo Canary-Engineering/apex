@@ -1,7 +1,7 @@
 //! Integration tests: end-to-end backup and restore flow with mock transport.
 
 use apex_backup::{create_backup, restore_stock, verify_backup_exists};
-use apex_common::EngineFamily;
+use apex_common::{EngineFamily, UnlockType};
 use apex_test_utils::{
     script_successful_backup, script_successful_flash, test_ecu_id, MockTransport,
     TestProgressCallback,
@@ -32,7 +32,7 @@ async fn e2e_backup_then_restore_b58() {
 
     let cb2 = TestProgressCallback::new();
     let mut uds_restore = UdsClient::new(mock_restore);
-    restore_stock(&mut uds_restore, &backup, Some(&cb2))
+    restore_stock(&mut uds_restore, &backup, Some(UnlockType::Bench), Some(&cb2))
         .await
         .unwrap();
     assert!(cb2.event_count() > 0);

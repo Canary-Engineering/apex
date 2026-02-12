@@ -18,6 +18,7 @@ use bytes::Bytes;
 use apex_common::{
     CanaryError, EcuId, EcuType, EngineFamily, Platform, ProgressCallback, ProgressEvent,
 };
+use apex_tune_format::WriteType;
 use apex_transport::{AdapterInfo, ConnectionType, Transport};
 
 // ---------------------------------------------------------------------------
@@ -216,11 +217,30 @@ pub fn test_calibration_with_vin(
 /// Scripts: enter_session ok, security_access (seed + key) ok,
 /// request_download ok, N transfer_data blocks ok, transfer_exit ok.
 pub fn script_successful_flash(mock: &MockTransport, engine_family: EngineFamily) {
+    script_successful_flash_for_write(mock, engine_family, WriteType::Map);
+}
+
+/// Script the mock transport for a successful flash sequence for the requested write type.
+pub fn script_successful_flash_for_write(
+    mock: &MockTransport,
+    engine_family: EngineFamily,
+    write_type: WriteType,
+) {
     let ecu_type = EcuType::from_engine_family(engine_family);
     let map = ecu_type.memory_map();
     let cal = map.calibration_sector().expect("no calibration sector");
+    let size = match write_type {
+        WriteType::Map
+        | WriteType::StockMap
+        | WriteType::StockEraseUnlock
+        | WriteType::StockKeepUnlock => cal.size as usize,
+        WriteType::Full | WriteType::Long => {
+            let program = map.program_sector().expect("no program sector");
+            (cal.size + program.size) as usize
+        }
+    };
     let transfer_size = map.transfer_size as usize;
-    let total_blocks = (cal.size as usize).div_ceil(transfer_size);
+    let total_blocks = size.div_ceil(transfer_size);
 
     // DiagnosticSessionControl positive response (0x50 + sub)
     mock.push_ok(&[0x50, 0x02]);
@@ -238,6 +258,88 @@ pub fn script_successful_flash(mock: &MockTransport, engine_family: EngineFamily
     }
     // RequestTransferExit
     mock.push_ok(&[0x77]);
+}
+
+/// Convert recorded UDS requests into normalized step strings.
+pub fn uds_trace_steps(requests: &[Bytes]) -> Vec<String> {
+    requests
+        .iter()
+        .map(|req| {
+            if req.is_empty() {
+                return "EMPTY".to_string();
+            }
+            match req[0] {
+                0x10 => format!("10:{:02X}", req.get(1).copied().unwrap_or(0x00)),
+                0x27 => format!("27:{:02X}", req.get(1).copied().unwrap_or(0x00)),
+                0x31 => {
+                    let sub = req.get(1).copied().unwrap_or(0x00);
+                    let rid_hi = req.get(2).copied().unwrap_or(0x00);
+                    let rid_lo = req.get(3).copied().unwrap_or(0x00);
+                    format!("31:{sub:02X}:{rid_hi:02X}{rid_lo:02X}")
+                }
+                0x34 => {
+                    // RequestDownload (ISO 14229-1): 0x34 DFI ALFI [addr...] [len...]
+                    // We normalize to "34:<addr>:<size>".
+                    if req.len() >= 11 && req.get(2).copied().unwrap_or(0x00) == 0x44 {
+                        let addr = u32::from_be_bytes([req[3], req[4], req[5], req[6]]);
+                        let size = u32::from_be_bytes([req[7], req[8], req[9], req[10]]);
+                        format!("34:{addr:08X}:{size:08X}")
+                    } else if req.len() >= 10 && req.get(1).copied().unwrap_or(0x00) == 0x44 {
+                        // Historical/buggy format without DFI: 0x34 ALFI [addr...] [len...]
+                        let addr = u32::from_be_bytes([req[2], req[3], req[4], req[5]]);
+                        let size = u32::from_be_bytes([req[6], req[7], req[8], req[9]]);
+                        format!("34:{addr:08X}:{size:08X}")
+                    } else {
+                        "34:SHORT".into()
+                    }
+                }
+                0x36 => "36".into(),
+                0x37 => "37".into(),
+                0x11 => format!("11:{:02X}", req.get(1).copied().unwrap_or(0x00)),
+                sid => format!("{sid:02X}"),
+            }
+        })
+        .collect()
+}
+
+/// Build the expected normalized UDS sequence for a flash flow.
+pub fn expected_flash_trace(
+    engine_family: EngineFamily,
+    write_type: WriteType,
+    reset_after_flash: bool,
+) -> Vec<String> {
+    let ecu_type = EcuType::from_engine_family(engine_family);
+    let map = ecu_type.memory_map();
+    let cal = map.calibration_sector().expect("no calibration sector");
+    let (start, size) = match write_type {
+        WriteType::Map
+        | WriteType::StockMap
+        | WriteType::StockEraseUnlock
+        | WriteType::StockKeepUnlock => (cal.start, cal.size),
+        WriteType::Full | WriteType::Long => {
+            let program = map.program_sector().expect("no program sector");
+            (cal.start, cal.size + program.size)
+        }
+    };
+    let total_blocks = (size as usize).div_ceil(map.transfer_size as usize);
+
+    let mut steps = vec![
+        "10:02".to_string(),
+        "27:01".to_string(),
+        "27:02".to_string(),
+        format!(
+            "31:01:{:02X}{:02X}",
+            (apex_common::ecu_type::routines::ERASE_MEMORY >> 8) as u8,
+            apex_common::ecu_type::routines::ERASE_MEMORY as u8
+        ),
+        format!("34:{start:08X}:{size:08X}"),
+    ];
+    steps.extend(std::iter::repeat_n("36".to_string(), total_blocks));
+    steps.push("37".to_string());
+    if reset_after_flash {
+        steps.push("11:01".to_string());
+    }
+    steps
 }
 
 /// Script the mock transport for a successful backup sequence.

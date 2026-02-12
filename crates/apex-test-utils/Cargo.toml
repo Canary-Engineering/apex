@@ -12,5 +12,6 @@ publish = false
 [dependencies]
 apex-common.workspace = true
 apex-transport.workspace = true
+apex-tune-format.workspace = true
 tokio.workspace = true
 bytes.workspace = true

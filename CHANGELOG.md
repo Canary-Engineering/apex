@@ -30,8 +30,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   - `read_coding()` / `write_coding()` — ECU coding read/write.
 
 - **`apex-flash`** — 3 new modules + major `flash_ecu` overhaul:
-  - `bootloader` — `read_bootloader()`, `write_bootloader()`,
-    `validate_bootloader()`, `BootloaderPhase`, `PatchResult`.
+  - `bootloader` — `read_bootloader()`, `validate_bootloader()`,
+    `BootloaderPhase`, `PatchResult` (bootloader *writes* are feature-gated).
+  - `dangerous` — feature-gated unlock/re-lock/bootloader-adjacent ops surface
+    (`dangerous-unlock-ops`) with explicit runtime acknowledgement gate.
   - `recovery` — `save_recovery_point()`, `load_recovery_point()`,
     `clear_recovery_point()`, `has_recovery_point()`, `is_interrupted()`.
   - `stock` — `generate_stock_bin()`, `generate_stock_apex()` for creating
@@ -106,6 +108,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- UDS `RequestDownload` (0x34) / `RequestUpload` (0x35) now include the required
+  DataFormatIdentifier byte, matching ISO 14229 framing.
+- K+DCAN/FTDI adapter ISO-TP receive now sends FlowControl for multi-frame ECU
+  responses, and loops past UDS "response pending" (NRC 0x78) where applicable.
+- Flash erase routine now temporarily uses an extended timeout to reduce spurious
+  timeouts during long erase operations.
 - Backup checksum now uses CRC-32 instead of a wrapping byte-sum, matching
   the tune-format validation expectations.
 - UDS test module now uses `crate::` paths instead of absolute crate names.

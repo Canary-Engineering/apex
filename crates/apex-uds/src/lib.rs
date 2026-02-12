@@ -88,6 +88,11 @@ impl<T: Transport> UdsClient<T> {
         self.timeout = timeout;
     }
 
+    /// Get the current timeout used for UDS requests.
+    pub fn timeout(&self) -> Duration {
+        self.timeout
+    }
+
     /// Get the current diagnostic session type.
     pub fn current_session(&self) -> session::DiagnosticSession {
         self.current_session
@@ -173,11 +178,16 @@ impl<T: Transport> UdsClient<T> {
         &self,
         address: u32,
         size: u32,
-        _data_format: u8,
+        data_format: u8,
     ) -> Result<(), CanaryError> {
+        // UDS RequestDownload format (ISO 14229-1):
+        // [0x34] [DataFormatIdentifier] [AddressAndLengthFormatIdentifier] [address...] [size...]
+        //
+        // DataFormatIdentifier: 0x00 = no compression, no encryption (typical for BMW bootloaders)
         // AddressAndLengthFormatIdentifier: 0x44 = 4-byte address, 4-byte size
         let req: Vec<u8> = vec![
             transfer::REQUEST_DOWNLOAD,
+            data_format,
             0x44,
             (address >> 24) as u8,
             (address >> 16) as u8,
@@ -194,8 +204,12 @@ impl<T: Transport> UdsClient<T> {
 
     /// Request upload (read): prepare ECU to send data from address.
     pub async fn request_upload(&self, address: u32, size: u32) -> Result<(), CanaryError> {
-        let req = [
+        // UDS RequestUpload format mirrors RequestDownload:
+        // [0x35] [DataFormatIdentifier] [AddressAndLengthFormatIdentifier] [address...] [size...]
+        // For our use-cases, data format is always 0x00 (raw/uncompressed).
+        let req: Vec<u8> = vec![
             transfer::REQUEST_UPLOAD,
+            0x00,
             0x44,
             (address >> 24) as u8,
             (address >> 16) as u8,
@@ -260,12 +274,14 @@ impl<T: Transport> UdsClient<T> {
     pub async fn read_data_by_identifier(&self, did: u16) -> Result<Bytes, CanaryError> {
         let req = [data::READ_DATA_BY_ID, (did >> 8) as u8, did as u8];
         let resp = self.send_request(&req).await?;
-        if resp.len() < 4 {
+        // Positive response format:
+        // [0x62] [DID hi] [DID lo] [data...]
+        if resp.len() < 3 {
             return Err(CanaryError::Internal(
                 "readDataByIdentifier response too short".into(),
             ));
         }
-        Ok(resp.slice(4..))
+        Ok(resp.slice(3..))
     }
 
     /// Write data by identifier (0x2E).
@@ -604,8 +620,8 @@ mod tests {
         mock.push_ok(&[0x62, 0xF1, 0x90, 0x41, 0x42, 0x43]);
         let client = UdsClient::new(mock);
         let data = client.read_data_by_identifier(0xF190).await.unwrap();
-        // Should return data after the DID echo (bytes 4+)
-        assert!(!data.is_empty());
+        // Should return data after the DID echo (bytes 3+)
+        assert_eq!(data.as_ref(), &[0x41, 0x42, 0x43]);
     }
 
     #[tokio::test]
@@ -618,7 +634,10 @@ mod tests {
             .await
             .unwrap();
         let reqs = mock.requests();
-        assert_eq!(reqs[0][0], 0x2E); // WriteDataByIdentifier SID
+        assert_eq!(
+            reqs[0].as_ref(),
+            &[0x2E, 0xF1, 0x90, 0x41, 0x42] // SID, DID, payload
+        );
     }
 
     #[tokio::test]
@@ -673,7 +692,16 @@ mod tests {
         client.request_transfer_exit().await.unwrap();
 
         let reqs = mock.requests();
-        assert_eq!(reqs[0][0], 0x34); // RequestDownload
+        assert_eq!(
+            reqs[0].as_ref(),
+            &[
+                0x34, // RequestDownload
+                0x00, // DataFormatIdentifier (no compression/encryption)
+                0x44, // 4-byte address, 4-byte size
+                0x00, 0x81, 0x00, 0x00, // address = 0x00810000
+                0x00, 0x03, 0x00, 0x00, // size    = 0x00030000
+            ]
+        );
         assert_eq!(reqs[1][0], 0x36); // TransferData
         assert_eq!(reqs[2][0], 0x37); // TransferExit
     }
@@ -692,6 +720,18 @@ mod tests {
         assert_eq!(data[0], 0xDE);
         assert_eq!(data[1], 0xAD);
         client.request_transfer_exit().await.unwrap();
+
+        let reqs = mock.requests();
+        assert_eq!(
+            reqs[0].as_ref(),
+            &[
+                0x35, // RequestUpload
+                0x00, // DataFormatIdentifier (no compression/encryption)
+                0x44, // 4-byte address, 4-byte size
+                0x00, 0x81, 0x00, 0x00, // address = 0x00810000
+                0x00, 0x03, 0x00, 0x00, // size    = 0x00030000
+            ]
+        );
     }
 
     #[tokio::test]
@@ -704,6 +744,49 @@ mod tests {
             CanaryError::Timeout { .. } => {}
             other => panic!("expected Timeout, got: {other}"),
         }
+    }
+
+    #[tokio::test]
+    async fn tester_present_silent_uses_send_only() {
+        let mock = MockTransport::new();
+        let client = UdsClient::new(mock.clone());
+
+        client.tester_present_silent().await.unwrap();
+
+        let reqs = mock.requests();
+        assert_eq!(reqs.len(), 1);
+        assert_eq!(reqs[0].as_ref(), &[0x3E, 0x80]);
+    }
+
+    #[tokio::test]
+    async fn ecu_reset_timeout_is_treated_as_success() {
+        let mock = MockTransport::new();
+        mock.push_error(CanaryError::Timeout { timeout_ms: 10 });
+        let client = UdsClient::new(mock);
+        client
+            .ecu_reset(session::ResetType::HardReset)
+            .await
+            .expect("timeout should be treated as ok for ECU reset");
+    }
+
+    #[tokio::test]
+    async fn read_coding_returns_not_present_on_out_of_range_nrc() {
+        let mock = MockTransport::new();
+        // Request out of range for coding DID.
+        mock.push_nrc(data::READ_DATA_BY_ID, 0x31);
+        let client = UdsClient::new(mock);
+        let coding = client.read_coding().await.unwrap();
+        assert!(!coding.present);
+        assert!(coding.raw.is_empty());
+    }
+
+    #[tokio::test]
+    async fn write_coding_no_data_does_not_send_request() {
+        let mock = MockTransport::new();
+        let client = UdsClient::new(mock.clone());
+        let status = client.write_coding(&[]).await.unwrap();
+        assert_eq!(status, coding::CodingStatus::NoData);
+        assert_eq!(mock.request_count(), 0);
     }
 
     #[test]

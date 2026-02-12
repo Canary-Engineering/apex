@@ -7,6 +7,17 @@ license.workspace = true
 repository.workspace = true
 rust-version.workspace = true
 
+[features]
+# Bootloader writes are intentionally disabled by default. Enabling this feature
+# opts in to compiling the code path that can write the ECU bootloader sector,
+# which is a high-risk operation and can brick an ECU if misused.
+dangerous-bootloader-write = []
+
+# High-risk flows that emulate the existence of "unlock/re-lock/install bootloader"
+# operations found in some commercial tools. These are intentionally kept
+# separate from normal flashing and require an explicit opt-in.
+dangerous-unlock-ops = ["dangerous-bootloader-write"]
+
 [dependencies]
 apex-common.workspace = true
 apex-transport.workspace = true

@@ -98,7 +98,8 @@ Supported parse paths in `apex-tune-format`:
 
 **Additional capabilities**
 
-- **Bootloader ops:** `apex_flash::bootloader` provides `read_bootloader()`, `write_bootloader()`, and `validate_bootloader()` for low-level ECU bootloader management.
+- **Bootloader ops:** `apex_flash::bootloader` provides `read_bootloader()` and `validate_bootloader()` for inspection. Bootloader *writes* are intentionally feature-gated (`dangerous-bootloader-write`) and are not used by normal flash flows.
+- **Dangerous unlock/re-lock flows (opt-in):** `apex_flash::dangerous` provides unlock/re-lock style operations (bootloader-adjacent) behind `apex-flash` feature `dangerous-unlock-ops`. These flows require an explicit runtime acknowledgement and are not part of the safe flashing surface.
 - **Flash recovery:** `apex_flash::recovery` saves/loads session state so interrupted flashes can be resumed.
 - **Stock file generation:** `apex_flash::stock` generates clean stock BIN or APEX files from ECU backups.
 - **Channel/preset import:** `apex_metrics::channel_import` loads custom monitoring channel definitions and tuner logging presets.
@@ -116,6 +117,8 @@ The stack is in place for **bench-unlocked** B58 Gen1 ECUs:
 - Flow: programming session → security access 0x01/0x02 → request download → transfer data → transfer exit
 
 **You must:** use an ECU that is already bench-unlocked (one-time physical step); use a K+DCAN adapter and build `apex-adapter` with feature `serial` for desktop; ensure a stock backup exists before flashing. The flash flow now includes an automatic **erase** step (UDS RoutineControl 0xFF02) before download when the ECU memory map requires it, as well as block-level retry and optional ECU reset after flash.
+
+If you want unlock/re-lock/bootloader install flows (as exposed by commercial apps), those are intentionally treated as **dangerous** and are behind a separate opt-in surface: `apex_flash::dangerous` (feature `dangerous-unlock-ops`).
 
 ---
 

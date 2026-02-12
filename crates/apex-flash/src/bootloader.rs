@@ -1,10 +1,16 @@
-//! Bootloader operations — read, write, patch, and validate the ECU bootloader.
+//! Bootloader operations — read, write (feature-gated), patch, and validate the ECU bootloader.
 //!
 //! The bootloader is the first code that runs when the ECU powers on. It is
 //! responsible for initializing hardware and launching the application firmware.
 //!
 //! Bootloader operations are critical and carry high risk. A failed bootloader
 //! write can permanently brick the ECU (requiring bench recovery or replacement).
+//!
+//! ## Safety Contract
+//!
+//! - `flash_ecu` does **not** use any bootloader write routines.
+//! - Bootloader *writes* are compiled only when the `dangerous-bootloader-write`
+//!   Cargo feature is enabled.
 //!
 //! From RE:
 //! - `"Installing bootloader (2mins)."` — Full bootloader install
@@ -134,6 +140,7 @@ pub async fn read_bootloader<T: Transport>(
 ///
 /// The bootloader sector is normally protected. The ECU must be in a special
 /// programming mode with elevated security access for this to succeed.
+#[cfg(feature = "dangerous-bootloader-write")]
 pub async fn write_bootloader<T: Transport>(
     uds: &apex_uds::UdsClient<T>,
     ecu_id: &EcuId,

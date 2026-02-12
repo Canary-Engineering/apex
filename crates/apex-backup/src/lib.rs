@@ -109,6 +109,7 @@ pub async fn create_backup<T: Transport>(
 pub async fn restore_stock<T: Transport>(
     uds: &mut apex_uds::UdsClient<T>,
     backup: &EcuBackup,
+    unlock_type: Option<apex_common::UnlockType>,
     progress: Option<&dyn ProgressCallback>,
 ) -> Result<(), CanaryError> {
     let config = apex_flash::FlashConfig {
@@ -120,6 +121,10 @@ pub async fn restore_stock<T: Transport>(
         reset_after_flash: true,
         max_retries: 3,
         force_sw_version: None,
+        preflash_conditions: None,
+        unlock_type,
+        recovery_base_dir: None,
+        recovery_ecu_id: None,
     };
     apex_flash::flash_ecu(uds, &config, progress).await?;
     Ok(())

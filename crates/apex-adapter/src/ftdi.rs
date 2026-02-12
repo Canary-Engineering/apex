@@ -12,7 +12,7 @@ use bytes::Bytes;
 #[cfg(feature = "serial")]
 use crate::isotp::{
     encode_consecutive_frame, encode_first_frame, encode_single_frame, pack_kdcan_frame,
-    parse_response_frame,
+    flow_control_frame, parse_response_frame,
 };
 
 #[cfg(feature = "serial")]
@@ -146,6 +146,74 @@ impl FtdiAdapter {
             .map_err(|e| CanaryError::Internal(format!("serial read data: {e}")))?;
         Ok(data)
     }
+
+    async fn send_isotp_pdu(
+        port: &mut tokio::sync::MutexGuard<'_, tokio_serial::SerialStream>,
+        pdu: &[u8],
+        timeout: Duration,
+    ) -> Result<(), CanaryError> {
+        if pdu.len() <= 7 {
+            let frame = encode_single_frame(pdu)
+                .ok_or_else(|| CanaryError::Internal("single frame encode".into()))?;
+            Self::write_can_frame(port, CAN_ID_REQUEST, &frame).await?;
+            return Ok(());
+        }
+
+        let (first, mut rest) =
+            encode_first_frame(pdu).ok_or_else(|| CanaryError::Internal("first frame encode".into()))?;
+        Self::write_can_frame(port, CAN_ID_REQUEST, &first).await?;
+
+        let fc = Self::read_can_frame(port, CAN_ID_RESPONSE, timeout).await?;
+        if fc[0] != 0x30 {
+            return Err(CanaryError::Internal("expected flow control".into()));
+        }
+
+        let mut seq: u8 = 1;
+        while !rest.is_empty() {
+            let chunk = if rest.len() >= 7 { &rest[..7] } else { rest };
+            let frame = encode_consecutive_frame(seq, chunk);
+            Self::write_can_frame(port, CAN_ID_REQUEST, &frame).await?;
+            rest = if rest.len() > 7 { &rest[7..] } else { &[] };
+            seq = (seq % 15) + 1;
+        }
+
+        Ok(())
+    }
+
+    async fn read_isotp_pdu(
+        port: &mut tokio::sync::MutexGuard<'_, tokio_serial::SerialStream>,
+        timeout: Duration,
+    ) -> Result<Bytes, CanaryError> {
+        let rx = Self::read_can_frame(port, CAN_ID_RESPONSE, timeout).await?;
+        let (single, total_or_len, first_chunk) = parse_response_frame(&rx)?;
+
+        if single {
+            return Ok(Bytes::copy_from_slice(first_chunk));
+        }
+
+        let total_len = total_or_len;
+        let mut out = Vec::with_capacity(total_len);
+        out.extend_from_slice(first_chunk);
+
+        // Receiver must send FlowControl before ECU will send consecutive frames.
+        let fc = flow_control_frame();
+        Self::write_can_frame(port, CAN_ID_REQUEST, &fc).await?;
+
+        let mut expected_seq = 1u8;
+        while out.len() < total_len {
+            let cf = Self::read_can_frame(port, CAN_ID_RESPONSE, timeout).await?;
+            if (cf[0] & 0xF0) != 0x20 {
+                return Err(CanaryError::Internal("expected consecutive frame".into()));
+            }
+            if (cf[0] & 0x0F) != expected_seq {
+                return Err(CanaryError::Internal("wrong consecutive sequence".into()));
+            }
+            expected_seq = (expected_seq % 15) + 1;
+            let need = (total_len - out.len()).min(7);
+            out.extend_from_slice(&cf[1..1 + need]);
+        }
+        Ok(Bytes::from(out))
+    }
 }
 
 impl Transport for FtdiAdapter {
@@ -229,66 +297,16 @@ impl Transport for FtdiAdapter {
                 .lock()
                 .await;
 
-            let req = request.as_ref();
-            if req.len() <= 7 {
-                let frame = encode_single_frame(req)
-                    .ok_or_else(|| CanaryError::Internal("single frame encode".into()))?;
-                Self::write_can_frame(&mut port_guard, CAN_ID_REQUEST, &frame).await?;
-                let rx = Self::read_can_frame(&mut port_guard, CAN_ID_RESPONSE, timeout).await?;
-                let (single, len, data) = parse_response_frame(&rx)?;
-                if !single {
-                    return Err(CanaryError::Internal(
-                        "expected single frame response".into(),
-                    ));
-                }
-                let mut out = Vec::with_capacity(len);
-                out.extend_from_slice(data);
-                return Ok(Bytes::from(out));
+            Self::send_isotp_pdu(&mut port_guard, request.as_ref(), timeout).await?;
+
+            // UDS "response pending" (NRC 0x78) is a valid intermediate response
+            // for long-running operations (e.g., erase routines). Keep reading until
+            // the final positive/negative response is received.
+            let mut resp = Self::read_isotp_pdu(&mut port_guard, timeout).await?;
+            while resp.len() >= 3 && resp[0] == 0x7F && resp[2] == 0x78 {
+                resp = Self::read_isotp_pdu(&mut port_guard, timeout).await?;
             }
-
-            // Multi-frame send
-            let (first, mut rest) = encode_first_frame(req)
-                .ok_or_else(|| CanaryError::Internal("first frame encode".into()))?;
-            Self::write_can_frame(&mut port_guard, CAN_ID_REQUEST, &first).await?;
-
-            let fc = Self::read_can_frame(&mut port_guard, CAN_ID_RESPONSE, timeout).await?;
-            if fc[0] != 0x30 {
-                return Err(CanaryError::Internal("expected flow control".into()));
-            }
-
-            let mut seq: u8 = 1;
-            while !rest.is_empty() {
-                let chunk = if rest.len() >= 7 { &rest[..7] } else { rest };
-                let frame = encode_consecutive_frame(seq, chunk);
-                Self::write_can_frame(&mut port_guard, CAN_ID_REQUEST, &frame).await?;
-                rest = if rest.len() > 7 { &rest[7..] } else { &[] };
-                seq = (seq % 15) + 1;
-            }
-
-            // Receive response
-            let rx = Self::read_can_frame(&mut port_guard, CAN_ID_RESPONSE, timeout).await?;
-            let (single, total_len, first_chunk) = parse_response_frame(&rx)?;
-
-            if single {
-                return Ok(Bytes::copy_from_slice(first_chunk));
-            }
-
-            let mut out = Vec::with_capacity(total_len);
-            out.extend_from_slice(first_chunk);
-            let mut expected_seq = 1u8;
-            while out.len() < total_len {
-                let cf = Self::read_can_frame(&mut port_guard, CAN_ID_RESPONSE, timeout).await?;
-                if (cf[0] & 0xF0) != 0x20 {
-                    return Err(CanaryError::Internal("expected consecutive frame".into()));
-                }
-                if (cf[0] & 0x0F) != expected_seq {
-                    return Err(CanaryError::Internal("wrong consecutive sequence".into()));
-                }
-                expected_seq = (expected_seq % 15) + 1;
-                let need = (total_len - out.len()).min(7);
-                out.extend_from_slice(&cf[1..1 + need]);
-            }
-            Ok(Bytes::from(out))
+            Ok(resp)
         }
         #[cfg(not(feature = "serial"))]
         {
@@ -300,11 +318,27 @@ impl Transport for FtdiAdapter {
     }
 
     async fn send(&self, request: &Bytes) -> Result<(), CanaryError> {
-        let _ = request;
-        // Fire-and-forget not used for standard UDS; could implement if needed.
-        Err(CanaryError::Internal(
-            "send without response not implemented".into(),
-        ))
+        #[cfg(feature = "serial")]
+        {
+            let mut port_guard = self
+                .port
+                .as_ref()
+                .ok_or_else(|| CanaryError::Internal("not connected".into()))?
+                .lock()
+                .await;
+            // `send()` is used for silent keep-alives (TesterPresent 0x3E 0x80) and
+            // similar fire-and-forget messages. We still need to complete ISO-TP
+            // framing, including FlowControl handling for multi-frame requests.
+            Self::send_isotp_pdu(&mut port_guard, request.as_ref(), Duration::from_secs(2)).await?;
+            Ok(())
+        }
+        #[cfg(not(feature = "serial"))]
+        {
+            let _ = (self, request);
+            Err(CanaryError::Internal(
+                "FTDI send requires 'serial' feature".into(),
+            ))
+        }
     }
 
     fn adapter_info(&self) -> Option<&AdapterInfo> {

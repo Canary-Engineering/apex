@@ -19,16 +19,25 @@
 //! and connection monitoring during the flash operation.
 
 pub mod bootloader;
+#[cfg(feature = "dangerous-unlock-ops")]
+#[path = "restricted.rs"]
+pub mod dangerous;
 pub mod options;
 pub mod patch;
 pub mod recovery;
 pub mod session;
 pub mod stock;
 
-use apex_common::{CanaryError, EcuId, EcuType, ProgressCallback, ProgressEvent, ProgressPhase};
+use apex_common::{
+    unlock_requirement, validate_preflash, CanaryError, EcuId, EcuMemoryMap, EcuType,
+    PreFlashCondition, ProgressCallback, ProgressEvent, ProgressPhase, UnlockMethod, UnlockType,
+};
 use apex_transport::Transport;
+use apex_tune_format::WriteType;
 use apex_uds::security_access::SecurityLevel;
 use apex_uds::{keys, session::DiagnosticSession};
+use std::path::PathBuf;
+use std::time::{SystemTime, UNIX_EPOCH};
 use std::time::Instant;
 
 /// Configuration for a flash operation.
@@ -52,6 +61,16 @@ pub struct FlashConfig {
     /// Force a specific DME software version (use only if instructed).
     /// When `Some`, the flash process will skip SW version validation.
     pub force_sw_version: Option<String>,
+    /// Optional pre-flash condition list (PPC_01..PPC_0C equivalent).
+    /// If provided, all must pass before flashing.
+    pub preflash_conditions: Option<Vec<PreFlashCondition>>,
+    /// Optional detected unlock state from app-side checks.
+    /// If provided, flash flow validates it against ECU requirements.
+    pub unlock_type: Option<UnlockType>,
+    /// Optional recovery directory for recovery checkpoint behavior.
+    pub recovery_base_dir: Option<PathBuf>,
+    /// Optional stable ECU instance id for recovery file naming.
+    pub recovery_ecu_id: Option<String>,
 }
 
 /// Result of a completed flash operation.
@@ -65,6 +84,130 @@ pub struct FlashResult {
     pub elapsed_ms: u64,
     /// Any warnings (non-fatal issues detected during flash).
     pub warnings: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct WritePlan {
+    start: u32,
+    size: u32,
+    expected_len: usize,
+}
+
+fn ranges_overlap(a_start: u32, a_size: u32, b_start: u32, b_size: u32) -> bool {
+    let a0 = a_start as u64;
+    let a1 = a0.saturating_add(a_size as u64);
+    let b0 = b_start as u64;
+    let b1 = b0.saturating_add(b_size as u64);
+    a0 < b1 && b0 < a1
+}
+
+fn validate_write_plan_safety(map: &EcuMemoryMap, plan: &WritePlan) -> Result<(), CanaryError> {
+    if plan.size == 0 {
+        return Err(CanaryError::FlashWriteRejected {
+            reason: "invalid write plan: size is 0".into(),
+        });
+    }
+
+    // Never allow writes outside the ECU flash region.
+    let flash_start = map.flash_start as u64;
+    let flash_end = flash_start.saturating_add(map.flash_size as u64);
+    let plan_start = plan.start as u64;
+    let plan_end = plan_start.saturating_add(plan.size as u64);
+    if plan_start < flash_start || plan_end > flash_end {
+        return Err(CanaryError::FlashWriteRejected {
+            reason: format!(
+                "write plan out of flash bounds: plan=0x{plan_start:08X}..0x{plan_end:08X}, flash=0x{flash_start:08X}..0x{flash_end:08X}"
+            ),
+        });
+    }
+
+    // Never allow any flow to overlap the bootloader sector.
+    if let Some(bl) = map.bootloader_sector() {
+        if ranges_overlap(plan.start, plan.size, bl.start, bl.size) {
+            return Err(CanaryError::FlashWriteRejected {
+                reason: format!(
+                    "write plan overlaps bootloader sector (forbidden): plan=0x{:08X}..0x{:08X}, bootloader=0x{:08X}..0x{:08X}",
+                    plan.start,
+                    plan.start.saturating_add(plan.size),
+                    bl.start,
+                    bl.start.saturating_add(bl.size)
+                ),
+            });
+        }
+    }
+
+    Ok(())
+}
+
+fn make_recovery_ecu_id(config: &FlashConfig) -> String {
+    if let Some(id) = &config.recovery_ecu_id {
+        return id.clone();
+    }
+    format!(
+        "{}-{}-{}",
+        config.ecu_id.engine_family, config.ecu_id.hw_part_number, config.ecu_id.sw_version
+    )
+}
+
+fn update_recovery_point(
+    config: &FlashConfig,
+    phase: session::FlashPhase,
+    last_written_block: u32,
+    total_blocks: u32,
+    checksum: u32,
+) -> Result<(), CanaryError> {
+    let Some(base_dir) = config.recovery_base_dir.as_deref() else {
+        return Ok(());
+    };
+    let ecu_id = make_recovery_ecu_id(config);
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|e| CanaryError::Internal(format!("system clock error: {e}")))?;
+    let now = format!("{}", ts.as_secs());
+    let state = session::FlashSessionState {
+        session_id: format!("flash-{}", ts.as_millis()),
+        ecu_id,
+        phase,
+        last_written_block,
+        total_blocks,
+        tune_checksum: checksum,
+        started_at: now.clone(),
+        updated_at: now,
+    };
+    recovery::save_recovery_point(base_dir, &state)?;
+    Ok(())
+}
+
+fn write_plan_for(map: &EcuMemoryMap, write_type: WriteType) -> Result<WritePlan, CanaryError> {
+    let cal = map
+        .calibration_sector()
+        .ok_or_else(|| CanaryError::Internal("no calibration sector".into()))?;
+
+    match write_type {
+        WriteType::Map
+        | WriteType::StockMap
+        | WriteType::StockEraseUnlock
+        | WriteType::StockKeepUnlock => Ok(WritePlan {
+            start: cal.start,
+            size: cal.size,
+            expected_len: cal.size as usize,
+        }),
+        WriteType::Full | WriteType::Long => {
+            let program = map
+                .program_sector()
+                .ok_or_else(|| CanaryError::Internal("no program sector".into()))?;
+            if program.start != cal.start + cal.size {
+                return Err(CanaryError::Internal(
+                    "calibration/program sectors are not contiguous for full write".into(),
+                ));
+            }
+            Ok(WritePlan {
+                start: cal.start,
+                size: cal.size + program.size,
+                expected_len: (cal.size + program.size) as usize,
+            })
+        }
+    }
 }
 
 /// Select key derivation for the given engine family.
@@ -122,19 +265,99 @@ pub async fn flash_ecu<T: Transport>(
 
     let ecu_type = EcuType::from_engine_family(config.ecu_id.engine_family);
     let map = ecu_type.memory_map();
-    let cal = map
-        .calibration_sector()
-        .ok_or_else(|| CanaryError::Internal("no calibration sector".into()))?;
+    let plan = write_plan_for(&map, config.write_type)?;
+    validate_write_plan_safety(&map, &plan)?;
 
-    if config.tune_data.len() as u32 != cal.size {
+    if config.tune_data.len() != plan.expected_len {
         return Err(CanaryError::InvalidTuneFile {
             reason: format!(
-                "tune size {} does not match calibration size {}",
+                "tune size {} does not match expected size {} for {:?}",
                 config.tune_data.len(),
-                cal.size
+                plan.expected_len,
+                config.write_type
             ),
         });
     }
+
+    if let Some(conditions) = &config.preflash_conditions {
+        let pre = validate_preflash(conditions);
+        if !pre.all_met {
+            return Err(CanaryError::FlashWriteRejected {
+                reason: pre
+                    .failure_summary()
+                    .unwrap_or_else(|| "pre-flash conditions not met".into()),
+            });
+        }
+    }
+
+    let unlock_req = unlock_requirement(ecu_type);
+    if unlock_req.required {
+        if let Some(state) = config.unlock_type.clone() {
+            if state.needs_recovery() {
+                return Err(CanaryError::FlashInterrupted {
+                    reason: format!("ECU unlock state requires recovery: {state}"),
+                });
+            }
+            if !state.can_flash() {
+                return Err(CanaryError::FlashWriteRejected {
+                    reason: format!("ECU unlock state does not allow flash: {state}"),
+                });
+            }
+        } else {
+            // Bench-unlock-required ECUs should not proceed without an explicit unlock-state
+            // decision from the caller.
+            if matches!(unlock_req.method, UnlockMethod::Bench | UnlockMethod::BenchFull) {
+                return Err(CanaryError::FlashWriteRejected {
+                    reason: format!(
+                        "unlock state not provided; required for {ecu_type}: {}",
+                        unlock_req.description
+                    ),
+                });
+            }
+            warnings.push(
+                "Unlock state not provided; proceeding without unlock-state parity checks.".into(),
+            );
+        }
+    }
+
+    if let Some(base_dir) = config.recovery_base_dir.as_deref() {
+        let recovery_ecu_id = make_recovery_ecu_id(config);
+        emit_progress(
+            progress,
+            ProgressPhase::Connecting,
+            0,
+            0,
+            "Checking Recovery Point",
+        );
+        if let Some(point) = recovery::load_recovery_point(base_dir, &recovery_ecu_id)? {
+            if recovery::is_interrupted(&point) {
+                warnings.push("Retry a failed map flash".into());
+            }
+        }
+        emit_progress(
+            progress,
+            ProgressPhase::Connecting,
+            0,
+            0,
+            "Saving Recovery Point",
+        );
+        update_recovery_point(config, session::FlashPhase::Setup, 0, 0, 0)?;
+    }
+
+    emit_progress(
+        progress,
+        ProgressPhase::Connecting,
+        0,
+        0,
+        "Contacting the DME...",
+    );
+    emit_progress(
+        progress,
+        ProgressPhase::Connecting,
+        0,
+        0,
+        "Communicating with the DME...",
+    );
 
     // -- Phase 1: Enter programming session --
     emit_progress(
@@ -142,7 +365,7 @@ pub async fn flash_ecu<T: Transport>(
         ProgressPhase::Connecting,
         0,
         0,
-        "Entering programming session...",
+        "Preparing the DME.",
     );
     uds.enter_session(DiagnosticSession::Programming).await?;
 
@@ -152,7 +375,7 @@ pub async fn flash_ecu<T: Transport>(
         ProgressPhase::Connecting,
         0,
         0,
-        "Security access...",
+        "Accessing DME",
     );
     let key_derivation = key_derivation_for(config.ecu_id.engine_family);
     uds.security_access(SecurityLevel::Programming, key_derivation.as_ref())
@@ -163,28 +386,44 @@ pub async fn flash_ecu<T: Transport>(
     if !config.options.is_empty() {
         patch::apply_options(&mut tune_data, &config.options, &config.ecu_id)?;
     }
+    emit_progress(
+        progress,
+        ProgressPhase::Connecting,
+        0,
+        0,
+        "Preparing the flash data.",
+    );
 
-    // -- Phase 4: Erase calibration sector (if ECU requires it) --
+    // -- Phase 4: Erase target sector(s) (if ECU requires it) --
     if map.erase_required {
+        update_recovery_point(config, session::FlashPhase::Erasing, 0, 0, 0)?;
         emit_progress(
             progress,
             ProgressPhase::Erasing,
             0,
             0,
-            "Erasing calibration sector...",
+            "Flashing the ECU.",
         );
         let erase_params = vec![
-            (cal.start >> 24) as u8,
-            (cal.start >> 16) as u8,
-            (cal.start >> 8) as u8,
-            cal.start as u8,
-            (cal.size >> 24) as u8,
-            (cal.size >> 16) as u8,
-            (cal.size >> 8) as u8,
-            cal.size as u8,
+            (plan.start >> 24) as u8,
+            (plan.start >> 16) as u8,
+            (plan.start >> 8) as u8,
+            plan.start as u8,
+            (plan.size >> 24) as u8,
+            (plan.size >> 16) as u8,
+            (plan.size >> 8) as u8,
+            plan.size as u8,
         ];
-        uds.start_routine(apex_common::ecu_type::routines::ERASE_MEMORY, &erase_params)
-            .await?;
+        // Mass erase routines can take a long time on real ECUs. Use a longer
+        // timeout for this specific operation to reduce the chance of aborting
+        // while the ECU is still erasing flash.
+        let prev_timeout = uds.timeout();
+        uds.set_timeout(std::time::Duration::from_secs(120));
+        let erase_res =
+            uds.start_routine(apex_common::ecu_type::routines::ERASE_MEMORY, &erase_params)
+                .await;
+        uds.set_timeout(prev_timeout);
+        erase_res?;
     }
 
     // -- Phase 5: Request download --
@@ -193,14 +432,21 @@ pub async fn flash_ecu<T: Transport>(
         ProgressPhase::Writing,
         0,
         0,
-        "Requesting download...",
+        "Flashing the ECU.",
     );
-    uds.request_download(cal.start, cal.size, 0x00).await?;
+    uds.request_download(plan.start, plan.size, 0x00).await?;
 
     // -- Phase 6: Transfer data blocks (with retry) --
     let transfer_size = map.transfer_size as usize;
     let data = &tune_data[..];
     let total_blocks = data.len().div_ceil(transfer_size);
+    update_recovery_point(
+        config,
+        session::FlashPhase::Writing,
+        0,
+        total_blocks as u32,
+        apex_tune_format::crc32(data),
+    )?;
 
     for (i, chunk) in data.chunks(transfer_size).enumerate() {
         emit_progress(
@@ -243,14 +489,29 @@ pub async fn flash_ecu<T: Transport>(
                 }
             }
         }
+        if i % 16 == 0 || i + 1 == total_blocks {
+            update_recovery_point(
+                config,
+                session::FlashPhase::Writing,
+                i as u32 + 1,
+                total_blocks as u32,
+                apex_tune_format::crc32(data),
+            )?;
+        }
     }
 
     // -- Phase 7: Request transfer exit --
     uds.request_transfer_exit().await?;
 
+    if matches!(config.write_type, WriteType::StockEraseUnlock) {
+        warnings.push(
+            "Stock erase-unlock flow selected; unlock patch erase sequence is pending exact reference-flow parity implementation.".into(),
+        );
+    }
+
     // -- Phase 8: ECU reset (optional) --
     if config.reset_after_flash {
-        emit_progress(progress, ProgressPhase::Resetting, 0, 0, "Resetting ECU...");
+        emit_progress(progress, ProgressPhase::Resetting, 0, 0, "Restarting the ECU...");
         uds.ecu_reset(apex_uds::session::ResetType::HardReset)
             .await?;
     }
@@ -263,8 +524,13 @@ pub async fn flash_ecu<T: Transport>(
         ProgressPhase::Complete,
         total_blocks as u32,
         total_blocks as u32,
-        "Flash complete.",
+        "SUCCESS! Turn off ignition and wait 30 seconds.",
     );
+
+    if let Some(base_dir) = config.recovery_base_dir.as_deref() {
+        let recovery_ecu_id = make_recovery_ecu_id(config);
+        let _ = recovery::clear_recovery_point(base_dir, &recovery_ecu_id);
+    }
 
     Ok(FlashResult {
         success: true,
@@ -308,6 +574,53 @@ mod tests {
 
     // -- FlashConfig validation -------------------------------------------------
 
+    #[test]
+    fn validate_write_plan_safety_rejects_bootloader_overlap() {
+        let ecu_type = EcuType::from_engine_family(EngineFamily::B58);
+        let map = ecu_type.memory_map();
+        let bl = map.bootloader_sector().expect("bootloader sector");
+
+        let plan = WritePlan {
+            start: bl.start,
+            size: bl.size,
+            expected_len: bl.size as usize,
+        };
+
+        let err = validate_write_plan_safety(&map, &plan).unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("bootloader"), "got: {msg}");
+    }
+
+    #[test]
+    fn validate_write_plan_safety_all_write_types_avoid_bootloader() {
+        let families = [
+            EngineFamily::N54,
+            EngineFamily::N55,
+            EngineFamily::S55,
+            EngineFamily::B58,
+            EngineFamily::B48Gen2,
+            EngineFamily::S58,
+            EngineFamily::S63,
+            EngineFamily::N13,
+        ];
+        let write_types = [
+            WriteType::Map,
+            WriteType::StockMap,
+            WriteType::StockEraseUnlock,
+            WriteType::StockKeepUnlock,
+            WriteType::Full,
+            WriteType::Long,
+        ];
+        for family in families {
+            let ecu_type = EcuType::from_engine_family(family);
+            let map = ecu_type.memory_map();
+            for wt in write_types {
+                let plan = write_plan_for(&map, wt).expect("write plan");
+                validate_write_plan_safety(&map, &plan).expect("safe plan");
+            }
+        }
+    }
+
     #[tokio::test]
     async fn flash_rejects_without_backup() {
         let mock = MockTransport::new();
@@ -321,6 +634,10 @@ mod tests {
             reset_after_flash: false,
             max_retries: 1,
             force_sw_version: None,
+            preflash_conditions: None,
+            unlock_type: None,
+            recovery_base_dir: None,
+            recovery_ecu_id: None,
         };
         let err = flash_ecu(&mut uds, &config, None).await.unwrap_err();
         let msg = err.to_string();
@@ -340,12 +657,42 @@ mod tests {
             reset_after_flash: false,
             max_retries: 1,
             force_sw_version: None,
+            preflash_conditions: None,
+            unlock_type: None,
+            recovery_base_dir: None,
+            recovery_ecu_id: None,
         };
         let err = flash_ecu(&mut uds, &config, None).await.unwrap_err();
         let msg = err.to_string();
         assert!(
             msg.contains("does not match"),
             "expected size mismatch error, got: {msg}"
+        );
+    }
+
+    #[tokio::test]
+    async fn flash_rejects_full_write_with_map_sized_data() {
+        let mock = MockTransport::new();
+        let mut uds = UdsClient::new(mock);
+        let config = FlashConfig {
+            ecu_id: test_ecu_id(EngineFamily::B58),
+            tune_data: test_calibration_data(EngineFamily::B58, 0x00),
+            backup_verified: true,
+            options: vec![],
+            write_type: apex_tune_format::WriteType::Full,
+            reset_after_flash: false,
+            max_retries: 1,
+            force_sw_version: None,
+            preflash_conditions: None,
+            unlock_type: None,
+            recovery_base_dir: None,
+            recovery_ecu_id: None,
+        };
+        let err = flash_ecu(&mut uds, &config, None).await.unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains("expected size") && msg.contains("Full"),
+            "expected full-write size mismatch, got: {msg}"
         );
     }
 
@@ -366,12 +713,33 @@ mod tests {
             reset_after_flash: false,
             max_retries: 1,
             force_sw_version: None,
+            preflash_conditions: None,
+            unlock_type: Some(UnlockType::Bench),
+            recovery_base_dir: None,
+            recovery_ecu_id: None,
         };
         let result = flash_ecu(&mut uds, &config, Some(&cb)).await.unwrap();
         assert!(result.success);
         assert_eq!(result.checksum, apex_tune_format::crc32(&cal));
         assert!(result.elapsed_ms < 5000, "flash should be fast in mock");
         assert!(cb.event_count() > 0, "should have progress events");
+        let messages: Vec<String> = cb
+            .events()
+            .iter()
+            .filter_map(|e| e.message.clone())
+            .collect();
+        assert!(
+            messages
+                .iter()
+                .any(|m| m == "Contacting the DME..." || m == "Communicating with the DME..."),
+            "missing expected pre-flash stage messages: {messages:?}"
+        );
+        assert!(
+            messages
+                .iter()
+                .any(|m| m == "SUCCESS! Turn off ignition and wait 30 seconds."),
+            "missing expected completion message: {messages:?}"
+        );
         assert!(mock.remaining_responses() == 0, "all responses consumed");
     }
 
@@ -391,6 +759,10 @@ mod tests {
             reset_after_flash: false,
             max_retries: 1,
             force_sw_version: None,
+            preflash_conditions: None,
+            unlock_type: None,
+            recovery_base_dir: None,
+            recovery_ecu_id: None,
         };
         let result = flash_ecu(&mut uds, &config, None).await.unwrap();
         assert!(result.success);
@@ -412,6 +784,10 @@ mod tests {
             reset_after_flash: false,
             max_retries: 1,
             force_sw_version: None,
+            preflash_conditions: None,
+            unlock_type: None,
+            recovery_base_dir: None,
+            recovery_ecu_id: None,
         };
         let result = flash_ecu(&mut uds, &config, None).await.unwrap();
         assert!(result.success);
@@ -433,6 +809,10 @@ mod tests {
             reset_after_flash: false,
             max_retries: 1,
             force_sw_version: None,
+            preflash_conditions: None,
+            unlock_type: Some(UnlockType::Bench),
+            recovery_base_dir: None,
+            recovery_ecu_id: None,
         };
         let result = flash_ecu(&mut uds, &config, None).await.unwrap();
         assert!(result.success);
@@ -454,6 +834,10 @@ mod tests {
             reset_after_flash: false,
             max_retries: 1,
             force_sw_version: None,
+            preflash_conditions: None,
+            unlock_type: Some(UnlockType::Bench),
+            recovery_base_dir: None,
+            recovery_ecu_id: None,
         };
         // Options are applied AFTER session+security, so we need to get past those
         let err = flash_ecu(&mut uds, &config, None).await.unwrap_err();
@@ -481,6 +865,10 @@ mod tests {
             reset_after_flash: false,
             max_retries: 1,
             force_sw_version: None,
+            preflash_conditions: None,
+            unlock_type: Some(UnlockType::Bench),
+            recovery_base_dir: None,
+            recovery_ecu_id: None,
         };
         let err = flash_ecu(&mut uds, &config, None).await.unwrap_err();
         let msg = err.to_string();
