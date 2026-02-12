@@ -21,8 +21,11 @@ checksum = "5f0e0fee31ef5ed1ba1316088939cea399010ed7731dba877ed44aeb407a75ea"
 name = "apex-adapter"
 version = "0.1.0"
 dependencies = [
+ "apex-backup",
  "apex-common",
  "apex-transport",
+ "apex-tune-format",
+ "apex-uds",
  "bytes",
  "serialport",
  "thiserror",

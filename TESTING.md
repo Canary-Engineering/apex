@@ -2,6 +2,17 @@
 
 This workspace is safety-critical: tests focus on deterministic request framing, flow ordering, and error handling, using scripted transports instead of real vehicles.
 
+## Why There Are Mock Tests
+
+Flashing is safety-critical and hardware-dependent. Automated tests must be:
+- deterministic (no timing flakiness, no dependency on a specific vehicle being present)
+- safe (no risk of erasing/writing a real ECU during CI)
+- runnable in CI (no hardware required)
+
+For that reason, most tests use `apex-test-utils::MockTransport` to simulate the ECU/adapter boundary and assert exact request bytes and sequence ordering.
+
+If you want tests that talk to real hardware, use the HIL tests below.
+
 ## Run
 
 ```bash
@@ -32,6 +43,31 @@ cargo test -p apex-flash --features dangerous-unlock-ops
 
 # Serial/K+DCAN transport implementation (may require serial deps on your host)
 cargo test -p apex-adapter --features serial
+```
+
+## Hardware-In-The-Loop (HIL) Tests (No Mocks)
+
+This repo also includes **hardware smoke tests** that talk to a real ECU via a real adapter.
+
+Important constraints:
+- These tests are `#[ignore]` and do not run unless you explicitly request ignored tests.
+- They are designed to be **read-only** (diagnostics + upload/reads) and should not perform flash/erase/write.
+- You must provide the serial port path via environment variable(s).
+
+Run:
+
+```bash
+# Requires the adapter + vehicle/bench setup to be connected and responding.
+# Example serial port: /dev/ttyUSB0 (Linux) or COM3 (Windows)
+APEX_HIL_PORT=/dev/ttyUSB0 \
+APEX_HIL_ENGINE_FAMILY=B58 \
+cargo test -p apex-adapter --features serial -- --ignored
+
+# Optional: assert VIN exactly
+APEX_HIL_PORT=/dev/ttyUSB0 \
+APEX_HIL_ENGINE_FAMILY=B58 \
+APEX_HIL_EXPECT_VIN=WBAxxxxxxxxxxxxxx \
+cargo test -p apex-adapter --features serial -- --ignored
 ```
 
 ## Test Types
@@ -84,4 +120,3 @@ cargo test -p apex-adapter --features serial
 2. Script ECU responses with `mock.push_ok(...)` / `mock.push_nrc(...)` / `mock.push_error(...)`.
 3. Assert request bytes with `mock.requests()` for packet-level correctness.
 4. Keep tests deterministic: no sleeps, no wall-clock assertions, no hardware dependencies.
-

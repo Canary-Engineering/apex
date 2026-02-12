@@ -8,11 +8,11 @@
 //!
 //! | ECU Type | Engine(s) | Protocol | Processor | Notes |
 //! |----------|-----------|----------|-----------|-------|
-//! | MSD80 | N54 | KWP2000 | MPC5xx | Direct OBD flash (RSA bypass via OBD) |
-//! | MSD81 | N54 | KWP2000 | MPC5xx | Direct OBD flash (RSA bypass via OBD) |
-//! | MEVD17.2 | N55, S55 | UDS | TriCore | Direct OBD flash (RSA bypass via OBD) |
-//! | MG1 | B58, B48 | UDS | TriCore TC277 | Bench unlock required for OBD flash |
-//! | MD1 | S58 | UDS | TriCore TC277 | Bench unlock required for OBD flash |
+//! | MSD80 | N54 | KWP2000 | MPC5xx | Protocol modeled; KWP stack not implemented in this workspace yet |
+//! | MSD81 | N54 | KWP2000 | MPC5xx | Protocol modeled; KWP stack not implemented in this workspace yet |
+//! | MEVD17.2 | N55, S55 | UDS | TriCore | UDS supported |
+//! | MG1 | B58, B48 | UDS | TriCore TC277 | UDS supported; bench unlock typically required |
+//! | MD1 | S58 | UDS | TriCore TC277 | UDS supported; bench unlock typically required |
 
 use serde::{Deserialize, Serialize};
 
@@ -73,9 +73,8 @@ impl EcuType {
 
     /// Whether this ECU requires a bench unlock before OBD flashing.
     ///
-    /// MG1 and MD1 ECUs need a one-time physical bench unlock ($100–$300)
-    /// to disable RSA firmware signature verification. After unlock, OBD
-    /// flashing works with the standard CRC seed/key.
+    /// MG1 and MD1 ECUs typically require a one-time physical bench unlock
+    /// before OBD flashing is possible/safe.
     pub fn requires_bench_unlock(&self) -> bool {
         matches!(self, Self::Mg1 | Self::Md1)
     }

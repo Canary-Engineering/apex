@@ -1,0 +1,91 @@
+# Flashing (`apex-flash`)
+
+This file documents the safe flashing surface (`flash_ecu`) and the surrounding modules.
+
+## Scope
+
+`flash_ecu` targets standard calibration flashing and full-program flashing over UDS for ECU types that support UDS.
+
+Bootloader-adjacent operations exist, but are not part of the safe flashing surface. See `SAFETY.md` and `FEATURE_FLAGS.md`.
+
+## API
+
+- `apex_flash::flash_ecu(uds, config, progress) -> FlashResult`
+- `FlashConfig` controls:
+  - ECU identity (`ecu_id`)
+  - bytes to write (`tune_data`)
+  - `WriteType` (map/full/etc)
+  - retries (`max_retries`)
+  - optional reset
+  - optional pre-flash conditions
+  - optional unlock-state declaration
+  - optional recovery directory
+
+## Safe Flash Flow (Current Implementation)
+
+The flow below is the exact ordering enforced by integration tests using a scripted transport.
+
+1. Pre-flight:
+   - Reject if `backup_verified == false`.
+   - Determine `EcuType` and memory map from `ecu_id.engine_family`.
+   - Compute a write plan from the selected `WriteType`.
+   - Reject if:
+     - tune size != expected write size
+     - write plan is outside flash bounds
+     - write plan overlaps the bootloader sector
+   - If `preflash_conditions` is provided, reject if any condition is unmet.
+   - If the ECU requires a bench unlock, require `unlock_type` to be provided.
+2. Recovery check (optional):
+   - If a recovery directory is configured and a recovery point exists, emit a warning for interrupted sessions.
+3. Session + security:
+   - Enter programming session (`0x10 0x02`).
+   - Perform security access (`0x27`) using the selected seed/key algorithm.
+4. Patch pipeline:
+   - If `FlashConfig.options` is not empty, call `patch::apply_options(...)`.
+   - Note: all options currently stub as `OptionPatchNotImplemented`.
+5. Erase (if required by memory map):
+   - RoutineControl StartRoutine `0x31 0x01` with routine ID `0xFF00` (erase) and `[addr, len]` parameters.
+   - Timeout is extended for this call only.
+6. Download/write:
+   - RequestDownload `0x34` with:
+     - `DataFormatIdentifier = 0x00` (raw)
+     - `AddressAndLengthFormatIdentifier = 0x44` (4-byte addr + 4-byte len)
+   - For each block:
+     - TransferData `0x36` with a 1-based block counter, wrapping every 255 blocks.
+     - Data is padded to the ECU transfer size using `0xFF`.
+     - Retries are applied per block up to `max_retries`.
+   - RequestTransferExit `0x37`.
+7. Reset (optional):
+   - ECUReset `0x11 0x01` (hard reset) if `reset_after_flash` is true.
+8. Completion:
+   - Emits a final progress event and clears recovery point (if configured).
+
+## Progress Reporting
+
+All long operations accept an optional `ProgressCallback`. `flash_ecu` emits:
+
+- phase changes (`Connecting`, `Erasing`, `Writing`, `Resetting`, `Complete`)
+- block counters during the transfer loop
+
+The actual strings are not a stable API; treat progress text as display-only.
+
+## Bootloader Module
+
+`apex_flash::bootloader` provides:
+
+- `read_bootloader()`: read the bootloader sector (upload + transfer reads)
+- `validate_bootloader()`: CRC32 of the bootloader sector
+- `write_bootloader()`: feature-gated write path (high risk)
+
+`flash_ecu` never calls the bootloader write path.
+
+## Restricted Operations Module
+
+A separate module exists for bootloader-adjacent flows (unlock/re-lock style ops):
+
+- compiled only with feature `dangerous-unlock-ops`
+- runtime-gated by an acknowledgement phrase
+- not reachable from `flash_ecu`
+
+This is intentionally isolated to reduce the chance of accidental invocation.
+

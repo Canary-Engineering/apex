@@ -8,7 +8,7 @@
 
 ## What is this?
 
-**Canary Apex** is a Rust workspace that implements the **vehicle logistics layer** for BMW ECU communication. It sits between the physical adapter (K+DCAN cable, WiFi adapter, etc.) and your application: diagnostic protocols (UDS/KWP), security access, flash and backup flows, live data, and tune format handling.
+**Canary Apex** is a Rust workspace that implements the **vehicle logistics layer** for BMW ECU communication. It sits between the physical adapter (K+DCAN cable, WiFi adapter, etc.) and your application: diagnostic protocols (UDS today; KWP2000 planned), security access, flash and backup flows, live data, and tune format handling.
 
 - **Library only:** no UI, no licensing, no tune catalog. Your app (mobile, desktop, or CLI) depends on these crates and calls the APIs.
 - **Adapter-agnostic:** implement the `Transport` trait for your hardware; all protocol and flash logic works on top.
@@ -19,10 +19,10 @@
 
 | Crate | Purpose |
 |-------|---------|
-| **apex-common** | Shared types: `EcuType`, `EngineFamily`, `EcuMemoryMap`, ECU status codes, unlock detection, pre-flash conditions, adaptation types, errors, progress reporting |
-| **apex-transport** | `Transport` trait: connect, send/receive raw frames; the adapter boundary (K+DCAN, WiFi, ENET, LegacyWifi) |
+| **apex-common** | Shared types: `EcuType`, `EngineFamily`, `EcuMemoryMap`, ECU status codes, unlock requirements/state modeling, pre-flash conditions, adaptation types, errors, progress reporting |
+| **apex-transport** | `Transport` trait: connect, send/receive raw frames; the adapter boundary (K+DCAN USB, WiFi; other connection types modeled but not implemented yet) |
 | **apex-uds** | UDS (ISO 14229): session control, security access (seed/key), data/transfer/DTC, ECU coding, map switching, ECU reset, tester present |
-| **apex-adapter** | Concrete transports: K+DCAN over FTDI (`serial` feature), WiFi, ENET, LegacyWifi stubs |
+| **apex-adapter** | Concrete transports: K+DCAN over FTDI (`serial` feature), WiFi stub |
 | **apex-flash** | Full flash flow: erase → download → transfer → verify; plus bootloader ops, flash recovery, stock file generation |
 | **apex-backup** | ECU backup (request upload + read) and restore (calls flash) |
 | **apex-metrics** | Live monitoring (DIDs), data logging sessions, channel/preset import, DTC read/clear, adaptation reset, CSV and `.canarylog` export |
@@ -44,6 +44,24 @@ cargo doc --open   # browse API docs
 ```
 
 **Using the library:** Add the crates you need to your `Cargo.toml` (e.g. `apex-flash`, `apex-uds`, `apex-adapter` with feature `serial`). Create a `Transport` (e.g. `FtdiAdapter`), wrap it in `UdsClient`, then call `apex_flash::flash_ecu` or `apex_backup::create_backup`. See each crate's `lib.rs` and docs for details.
+
+---
+
+## Docs
+
+- `DOCS.md` (index)
+- `ARCHITECTURE.md`
+- `SAFETY.md`
+- `FEATURE_FLAGS.md`
+- `LIMITATIONS.md`
+- `TRANSPORT.md`
+- `UDS.md`
+- `FLASHING.md`
+- `BACKUP.md`
+- `TUNE_FORMAT.md`
+- `METRICS.md`
+- `ERRORS.md`
+- `TESTING.md`
 
 ---
 
@@ -104,7 +122,7 @@ Supported parse paths in `apex-tune-format`:
 - **Stock file generation:** `apex_flash::stock` generates clean stock BIN or APEX files from ECU backups.
 - **Channel/preset import:** `apex_metrics::channel_import` loads custom monitoring channel definitions and tuner logging presets.
 - **Pre-flash conditions:** `apex_common::preflash` provides 12 safety checks (battery voltage, ignition, immobilizer, etc.) validated before flashing.
-- **Unlock detection:** `apex_common::unlock` detects ECU unlock state and determines required unlock methods per ECU type.
+- **Unlock requirements/state:** `apex_common::unlock` models unlock requirements per ECU type and carries caller-provided unlock state. Automatic unlock detection is not implemented in this workspace yet.
 
 ---
 
@@ -116,7 +134,7 @@ The stack is in place for **bench-unlocked** B58 Gen1 ECUs:
 - CRC 4-byte seed/key (Mg1KeyDerivation, matches community reference)
 - Flow: programming session → security access 0x01/0x02 → request download → transfer data → transfer exit
 
-**You must:** use an ECU that is already bench-unlocked (one-time physical step); use a K+DCAN adapter and build `apex-adapter` with feature `serial` for desktop; ensure a stock backup exists before flashing. The flash flow now includes an automatic **erase** step (UDS RoutineControl 0xFF02) before download when the ECU memory map requires it, as well as block-level retry and optional ECU reset after flash.
+**You must:** use an ECU that is already bench-unlocked (one-time physical step); use a K+DCAN adapter and build `apex-adapter` with feature `serial` for desktop; ensure a stock backup exists before flashing. The flash flow includes an automatic **erase** step (UDS RoutineControl 0xFF00 with address+length parameters) before download when the ECU memory map requires it, as well as block-level retry and optional ECU reset after flash.
 
 If you want unlock/re-lock/bootloader install flows (as exposed by commercial apps), those are intentionally treated as **dangerous** and are behind a separate opt-in surface: `apex_flash::dangerous` (feature `dangerous-unlock-ops`).
 
@@ -129,7 +147,7 @@ If you want unlock/re-lock/bootloader install flows (as exposed by commercial ap
 | Engine | ECU type | Protocol | Notes |
 |--------|----------|----------|--------|
 | B58 | MG1 | UDS | Bench unlock required |
-| N54 | MSD80/81 | KWP2000 | XOR seed/key |
+| N54 | MSD80/81 | KWP2000 | Planned (KWP2000-on-CAN not implemented yet) |
 | N55, S55 | MEVD17.2 | UDS | CRC seed/key |
 | S58 | MD1 | UDS | Bench unlock required |
 | B48 Gen2, S63, N13 | MG1 / MEVD17.2 | UDS | As per ECU type |

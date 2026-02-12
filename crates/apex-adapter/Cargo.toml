@@ -24,3 +24,6 @@ serialport = { workspace = true, optional = true }
 
 [dev-dependencies]
 tokio-test.workspace = true
+apex-uds.workspace = true
+apex-backup.workspace = true
+apex-tune-format.workspace = true

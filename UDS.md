@@ -1,0 +1,98 @@
+# UDS Layer (`apex-uds`)
+
+`apex-uds` implements a UDS (ISO 14229) client on top of the `apex-transport` boundary.
+
+## Design
+
+- `UdsClient<T: Transport>` is generic over the transport type (static dispatch).
+- `send_request()` is the single raw entry point that:
+  - sends a request PDU via `Transport::send_receive`
+  - detects UDS negative responses (`0x7F <SID> <NRC>`) and returns `CanaryError::UdsNegativeResponse`
+- Higher-level helpers build correctly-framed requests for common services.
+
+Important: NRC `0x78` "response pending" handling is not implemented in `UdsClient` itself. Some transports may implement it (see `TRANSPORT.md`).
+
+## Sessions
+
+- `enter_session(DiagnosticSession::Programming | Extended | Default)` sends:
+  - `[0x10, sub_function]`
+
+The `UdsClient` tracks the last session requested (`current_session()`), but it does not verify ECU state beyond request success.
+
+## Security Access (0x27)
+
+`security_access(level, key_derivation)` performs:
+
+1. Request seed: `[0x27, request_seed_sub]`
+2. Derive key from the seed bytes using `KeyDerivation`
+3. Send key: `[0x27, send_key_sub, key...]`
+
+Seed length is determined by the selected algorithm (`key_derivation.algorithm().seed_length()`).
+
+## Download / Upload (0x34 / 0x35)
+
+This repo uses the ISO 14229-1 framing:
+
+- RequestDownload:
+  - `[0x34, DataFormatIdentifier, AddressAndLengthFormatIdentifier, address..., length...]`
+- RequestUpload:
+  - `[0x35, DataFormatIdentifier, AddressAndLengthFormatIdentifier, address..., length...]`
+
+Choices:
+
+- `DataFormatIdentifier`:
+  - `0x00` means raw/uncompressed, no encryption.
+- `AddressAndLengthFormatIdentifier`:
+  - `0x44` means 4-byte address and 4-byte length.
+
+## TransferData / TransferExit (0x36 / 0x37)
+
+- TransferData write:
+  - `[0x36, block_counter, data...]`
+- TransferData read response is interpreted as:
+  - `[0x76, block_counter, data...]` and `UdsClient` returns the data portion
+- TransferExit:
+  - `[0x37]`
+
+Block counters are caller-controlled. Higher-level flows in `apex-flash` and `apex-backup` use 1-based counters and wrap every 255 blocks.
+
+## Data Identifiers (0x22 / 0x2E)
+
+- ReadDataByIdentifier:
+  - Request: `[0x22, DID_hi, DID_lo]`
+  - Positive response: `[0x62, DID_hi, DID_lo, payload...]`
+  - `UdsClient::read_data_by_identifier()` returns `payload...`
+- WriteDataByIdentifier:
+  - Request: `[0x2E, DID_hi, DID_lo, payload...]`
+  - Positive response: `[0x6E, DID_hi, DID_lo]`
+
+## DTC Services (0x19 / 0x14)
+
+`UdsClient` provides thin wrappers:
+
+- ReadDTCInformation (0x19)
+- ClearDiagnosticInformation (0x14) with group `0xFFFFFF` to clear all
+
+Parsing is implemented in `apex-uds::dtc`.
+
+## Routines (0x31)
+
+`start_routine(routine_id, params)` sends:
+
+- `[0x31, 0x01, routine_id_hi, routine_id_lo, params...]`
+
+Stop and request-results helpers exist as well.
+
+Routine IDs are ECU/ROM specific. The memory map currently provides some BMW-oriented placeholders via `apex_common::ecu_type::routines`.
+
+## Tester Present (0x3E)
+
+- `tester_present()` sends `[0x3E, 0x00]` and expects a response.
+- `tester_present_silent()` sends `[0x3E, 0x80]` via `Transport::send()` (no response).
+
+## ECU Reset (0x11)
+
+`ecu_reset(reset_type)` sends `[0x11, sub_function]`.
+
+If the ECU resets immediately and the request times out, the timeout is treated as success.
+

@@ -52,11 +52,15 @@ This document describes how the crates fit together and how data flows for flash
 1. **App** calls `apex_flash::flash_ecu(uds, config, progress)`.
 2. **apex-flash** validates pre-flash conditions (`apex_common::preflash`), checks `config.backup_verified`, and verifies tune size matches the ECU calibration sector.
 3. **apex-uds** enters programming session (`DiagnosticSession::Programming`).
-4. **apex-uds** runs security access (seed request -> key derivation -> send key) using the engine-family key algorithm from **apex-common** (e.g. `Mg1KeyDerivation` for B58).
-5. If `ecu_memory_map.erase_required`, **apex-flash** sends an erase command via UDS RoutineControl (0xFF02).
+4. **apex-flash** selects a key-derivation implementation based on `EngineFamily` and calls `UdsClient::security_access(...)` (seed request -> key derivation -> send key).
+5. If `ecu_memory_map.erase_required`, **apex-flash** sends an erase command via UDS RoutineControl (0xFF00) with address+length parameters.
 6. **apex-uds** runs request download (address + size), then a loop of transfer data (block counter + payload) with configurable retry on failure (`max_retries`), then request transfer exit.
 7. If `config.reset_after_flash`, **apex-uds** sends an ECU hard reset (0x11).
 8. Progress is reported via `ProgressCallback` to the app.
+
+### Protocol routing note
+
+`apex_common::EcuType::protocol()` models whether an ECU family uses UDS or KWP2000, but the current backend stack is **UDS-only** (`apex-uds`). KWP2000-on-CAN support is not implemented yet, so any KWP-labeled ECU types are not hardware-functional today.
 
 ### Additional flash operations
 
@@ -68,10 +72,10 @@ This document describes how the crates fit together and how data flows for flash
 
 ## Backup flow
 
-1. **App** calls `apex_backup::create_backup(uds, ecu_id, path, progress)`.
+1. **App** calls `apex_backup::create_backup(uds, ecu_id, progress)`.
 2. **apex-backup** uses the ECU's memory map from **apex-common** to determine sectors and sizes.
-3. **apex-uds** enters programming session, performs security access, then request upload + transfer read loop + transfer exit.
-4. Data is written to the given path. Restore is implemented as a call to `flash_ecu` with the backup data.
+3. **apex-uds** performs request upload + transfer read loop + transfer exit.
+4. Restore is implemented as a call to `flash_ecu` with the backup data.
 
 ---
 
@@ -99,15 +103,15 @@ This document describes how the crates fit together and how data flows for flash
 The **apex-transport** crate defines only the `Transport` trait:
 
 - `discover()` -- list available adapters
-- `connect(path)` / `disconnect()`
+- `connect()` / `disconnect()`
 - `send_receive(bytes)` -- send a frame, return the response
+- `send(bytes)` -- send without waiting for a response
 
 **apex-adapter** provides implementations:
 
 - **FTDI (K+DCAN)** -- with feature `serial`: ISO-TP over serial at 500k baud, K+DCAN framing. Without `serial`: stub for mobile FFI.
 - **WiFi** -- stub for wireless OBD adapter (app supplies implementation).
-- **ENET** -- `ConnectionType::Enet` for Ethernet-to-OBD (F/G-series direct TCP) -- stub, to be implemented per hardware.
-- **LegacyWifi** -- `ConnectionType::LegacyWifi` for deprecated orange WiFi adapters -- stub.
+  - Note: `ConnectionType::Enet` and `ConnectionType::LegacyWifi` exist as types, but there is no adapter implementation yet.
 
 Adding a new adapter: implement `Transport` in a new module; UDS, flash, and backup then work without change.
 

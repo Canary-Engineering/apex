@@ -107,10 +107,15 @@ pub enum ConnectionType {
 /// handle the physical connection details (WiFi HTTP, USB serial, etc.)
 /// while the UDS layer and higher crates work with raw byte frames.
 ///
-/// # Object Safety
+/// # Dyn Compatibility
 ///
-/// This trait is **object-safe** — it can be used as `Box<dyn Transport>`
-/// or `Arc<dyn Transport>` for runtime adapter selection.
+/// This trait uses `async fn` methods. That makes it **not** dyn-compatible
+/// (you cannot use `Box<dyn Transport>` directly on stable Rust).
+///
+/// The intended usage in this workspace is:
+/// - keep transports as concrete types and pass them via generics
+/// - if runtime selection is needed, wrap adapters in an enum and implement
+///   `Transport` for the enum (static dispatch)
 ///
 /// # Implementors
 ///
