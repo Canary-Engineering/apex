@@ -17,9 +17,15 @@ allow = [
     "BSD-2-Clause",
     "BSD-3-Clause",
     "ISC",
+    "MPL-2.0",
     "Unicode-3.0",
     "Unicode-DFS-2016",
     "Zlib",
+]
+# The `unescaper` crate uses a deprecated SPDX expression "GPL-3.0/MIT".
+# It is dual-licensed and the MIT side satisfies our policy.
+exceptions = [
+    { allow = ["GPL-3.0", "MIT"], crate = "unescaper" },
 ]
 # Confidence threshold for detecting a license from license text (0.0 - 1.0)
 confidence-threshold = 0.8

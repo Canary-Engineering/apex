@@ -15,6 +15,9 @@ use crate::isotp::{
     parse_response_frame,
 };
 
+#[cfg(feature = "serial")]
+use tokio_serial::SerialPortBuilderExt;
+
 /// BMW DME diagnostic request CAN ID (used when feature "serial" is enabled).
 #[allow(dead_code)]
 const CAN_ID_REQUEST: u32 = 0x6F1;
@@ -79,19 +82,7 @@ impl FtdiAdapter {
         serialport::available_ports()
             .unwrap_or_default()
             .into_iter()
-            .filter_map(|p| {
-                match &p.port_type {
-                    serialport::SerialPortType::UsbPort(usb) => {
-                        if usb.vid == FTDI_VENDOR_ID {
-                            Some(p.port_name.clone())
-                        } else {
-                            // CH340, CP2102, etc. often used for K+DCAN clones
-                            Some(p.port_name.clone())
-                        }
-                    }
-                    _ => Some(p.port_name),
-                }
-            })
+            .map(|p| p.port_name)
             .collect()
     }
 }
@@ -105,35 +96,34 @@ impl Default for FtdiAdapter {
 #[cfg(feature = "serial")]
 impl FtdiAdapter {
     async fn write_can_frame(
-        port: &tokio::sync::MutexGuard<tokio_serial::SerialStream>,
+        port: &mut tokio::sync::MutexGuard<'_, tokio_serial::SerialStream>,
         can_id: u32,
         data: &[u8; 8],
     ) -> Result<(), CanaryError> {
         use tokio::io::AsyncWriteExt;
         let frame = pack_kdcan_frame(can_id, data);
-        let mut p = port;
-        p.write_all(&frame)
+        port.write_all(&frame)
             .await
-            .map_err(|e| CanaryError::Internal(format!("serial write: {}", e)))?;
-        p.flush()
+            .map_err(|e| CanaryError::Internal(format!("serial write: {e}")))?;
+        port.flush()
             .await
-            .map_err(|e| CanaryError::Internal(format!("serial flush: {}", e)))?;
+            .map_err(|e| CanaryError::Internal(format!("serial flush: {e}")))?;
         Ok(())
     }
 
     async fn read_can_frame(
-        port: &tokio::sync::MutexGuard<tokio_serial::SerialStream>,
+        port: &mut tokio::sync::MutexGuard<'_, tokio_serial::SerialStream>,
         expected_id: u32,
         timeout: Duration,
     ) -> Result<[u8; 8], CanaryError> {
         use tokio::io::AsyncReadExt;
         let mut header = [0u8; 5];
-        let mut p = port;
-        let _ = tokio::time::timeout(timeout, p.read_exact(&mut header))
+        tokio::time::timeout(timeout, port.read_exact(&mut header))
             .await
             .map_err(|_| CanaryError::Timeout {
                 timeout_ms: timeout.as_millis() as u64,
-            })??;
+            })?
+            .map_err(|e| CanaryError::Internal(format!("serial read header: {e}")))?;
         let can_id = (header[0] as u32) << 24
             | (header[1] as u32) << 16
             | (header[2] as u32) << 8
@@ -148,11 +138,12 @@ impl FtdiAdapter {
         }
         let mut data = [0u8; 8];
         let n = (dlc as usize).min(8);
-        let _ = tokio::time::timeout(timeout, p.read_exact(&mut data[..n]))
+        tokio::time::timeout(timeout, port.read_exact(&mut data[..n]))
             .await
             .map_err(|_| CanaryError::Timeout {
                 timeout_ms: timeout.as_millis() as u64,
-            })??;
+            })?
+            .map_err(|e| CanaryError::Internal(format!("serial read data: {e}")))?;
         Ok(data)
     }
 }
@@ -185,17 +176,20 @@ impl Transport for FtdiAdapter {
     async fn connect(&mut self) -> Result<(), CanaryError> {
         #[cfg(feature = "serial")]
         {
+            let detected = Self::list_ports();
             let path = self
                 .port_path
                 .as_deref()
-                .or_else(|| Self::list_ports().first().map(String::as_str))
+                .or_else(|| detected.first().map(String::as_str))
                 .ok_or_else(|| CanaryError::Internal("no serial port specified or found".into()))?;
             let stream = tokio_serial::new(path, 500_000)
                 .data_bits(tokio_serial::DataBits::Eight)
                 .stop_bits(tokio_serial::StopBits::One)
                 .parity(tokio_serial::Parity::None)
                 .open_native_async()
-                .map_err(|e| CanaryError::Transport(format!("open {}: {}", path, e)))?;
+                .map_err(|e| CanaryError::ConnectionLost {
+                    reason: format!("open {path}: {e}"),
+                })?;
             self.port = Some(tokio::sync::Mutex::new(stream));
             self.connected = true;
             if self.port_path.is_none() {
@@ -228,7 +222,7 @@ impl Transport for FtdiAdapter {
     async fn send_receive(&self, request: &Bytes, timeout: Duration) -> Result<Bytes, CanaryError> {
         #[cfg(feature = "serial")]
         {
-            let port_guard = self
+            let mut port_guard = self
                 .port
                 .as_ref()
                 .ok_or_else(|| CanaryError::Internal("not connected".into()))?
@@ -239,8 +233,8 @@ impl Transport for FtdiAdapter {
             if req.len() <= 7 {
                 let frame = encode_single_frame(req)
                     .ok_or_else(|| CanaryError::Internal("single frame encode".into()))?;
-                Self::write_can_frame(&port_guard, CAN_ID_REQUEST, &frame).await?;
-                let rx = Self::read_can_frame(&port_guard, CAN_ID_RESPONSE, timeout).await?;
+                Self::write_can_frame(&mut port_guard, CAN_ID_REQUEST, &frame).await?;
+                let rx = Self::read_can_frame(&mut port_guard, CAN_ID_RESPONSE, timeout).await?;
                 let (single, len, data) = parse_response_frame(&rx)?;
                 if !single {
                     return Err(CanaryError::Internal(
@@ -255,9 +249,9 @@ impl Transport for FtdiAdapter {
             // Multi-frame send
             let (first, mut rest) = encode_first_frame(req)
                 .ok_or_else(|| CanaryError::Internal("first frame encode".into()))?;
-            Self::write_can_frame(&port_guard, CAN_ID_REQUEST, &first).await?;
+            Self::write_can_frame(&mut port_guard, CAN_ID_REQUEST, &first).await?;
 
-            let fc = Self::read_can_frame(&port_guard, CAN_ID_RESPONSE, timeout).await?;
+            let fc = Self::read_can_frame(&mut port_guard, CAN_ID_RESPONSE, timeout).await?;
             if fc[0] != 0x30 {
                 return Err(CanaryError::Internal("expected flow control".into()));
             }
@@ -266,13 +260,13 @@ impl Transport for FtdiAdapter {
             while !rest.is_empty() {
                 let chunk = if rest.len() >= 7 { &rest[..7] } else { rest };
                 let frame = encode_consecutive_frame(seq, chunk);
-                Self::write_can_frame(&port_guard, CAN_ID_REQUEST, &frame).await?;
+                Self::write_can_frame(&mut port_guard, CAN_ID_REQUEST, &frame).await?;
                 rest = if rest.len() > 7 { &rest[7..] } else { &[] };
                 seq = (seq % 15) + 1;
             }
 
             // Receive response
-            let rx = Self::read_can_frame(&port_guard, CAN_ID_RESPONSE, timeout).await?;
+            let rx = Self::read_can_frame(&mut port_guard, CAN_ID_RESPONSE, timeout).await?;
             let (single, total_len, first_chunk) = parse_response_frame(&rx)?;
 
             if single {
@@ -283,7 +277,7 @@ impl Transport for FtdiAdapter {
             out.extend_from_slice(first_chunk);
             let mut expected_seq = 1u8;
             while out.len() < total_len {
-                let cf = Self::read_can_frame(&port_guard, CAN_ID_RESPONSE, timeout).await?;
+                let cf = Self::read_can_frame(&mut port_guard, CAN_ID_RESPONSE, timeout).await?;
                 if (cf[0] & 0xF0) != 0x20 {
                     return Err(CanaryError::Internal("expected consecutive frame".into()));
                 }
