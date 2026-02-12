@@ -1,0 +1,21 @@
+[package]
+name = "apex-uds"
+description = "UDS (Unified Diagnostic Services) protocol layer for BMW ECU communication"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+apex-common.workspace = true
+apex-transport.workspace = true
+tokio.workspace = true
+thiserror.workspace = true
+bytes.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tokio-test.workspace = true
+apex-test-utils.workspace = true
+tokio = { workspace = true, features = ["macros", "rt"] }

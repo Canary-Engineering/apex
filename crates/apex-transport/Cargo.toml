@@ -1,0 +1,14 @@
+[package]
+name = "apex-transport"
+description = "Async transport trait for ECU adapter communication (WiFi, USB, future hardware)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+apex-common.workspace = true
+tokio.workspace = true
+thiserror.workspace = true
+bytes.workspace = true

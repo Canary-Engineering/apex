@@ -1,0 +1,62 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/apex-common",
+    "crates/apex-transport",
+    "crates/apex-uds",
+    "crates/apex-adapter",
+    "crates/apex-flash",
+    "crates/apex-backup",
+    "crates/apex-metrics",
+    "crates/apex-tune-format",
+    "crates/apex-test-utils",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+repository = "https://github.com/canary-core/canary-core"
+rust-version = "1.75"
+
+[workspace.dependencies]
+# Async runtime
+tokio = { version = "1", features = ["full"] }
+
+# Error handling
+thiserror = "2"
+
+# Serialization
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+# Logging / tracing
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+# Byte manipulation
+bytes = "1"
+
+# Time
+chrono = { version = "0.4", features = ["serde"] }
+
+# CSV export
+csv = "1"
+
+# Serial port (optional, for K+DCAN adapter)
+tokio-serial = { version = "5" }
+serialport = { version = "4" }
+
+# Testing
+tokio-test = "0.4"
+
+# Workspace crates (internal dependencies)
+apex-common = { path = "crates/apex-common" }
+apex-transport = { path = "crates/apex-transport" }
+apex-uds = { path = "crates/apex-uds" }
+apex-adapter = { path = "crates/apex-adapter" }
+apex-flash = { path = "crates/apex-flash" }
+apex-backup = { path = "crates/apex-backup" }
+apex-metrics = { path = "crates/apex-metrics" }
+apex-tune-format = { path = "crates/apex-tune-format" }
+apex-test-utils = { path = "crates/apex-test-utils" }

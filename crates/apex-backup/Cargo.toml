@@ -1,0 +1,27 @@
+[package]
+name = "apex-backup"
+description = "ECU backup (full ROM dump) and restore-to-stock operations"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+apex-common.workspace = true
+apex-flash.workspace = true
+apex-transport.workspace = true
+apex-tune-format.workspace = true
+apex-uds.workspace = true
+tokio.workspace = true
+thiserror.workspace = true
+bytes.workspace = true
+tracing.workspace = true
+chrono.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+tokio-test.workspace = true
+apex-test-utils.workspace = true
+tokio = { workspace = true, features = ["macros", "rt"] }

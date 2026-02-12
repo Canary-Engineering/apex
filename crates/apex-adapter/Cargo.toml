@@ -1,0 +1,26 @@
+[package]
+name = "apex-adapter"
+description = "Concrete transport implementations: WiFi adapter and FTDI/KDCAN USB"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[features]
+default = []
+# Enable K+DCAN over serial (desktop / CLI). Disable for mobile FFI-only build.
+serial = ["dep:tokio-serial", "dep:serialport"]
+
+[dependencies]
+apex-common.workspace = true
+apex-transport.workspace = true
+tokio.workspace = true
+thiserror.workspace = true
+bytes.workspace = true
+tracing.workspace = true
+tokio-serial = { workspace = true, optional = true }
+serialport = { workspace = true, optional = true }
+
+[dev-dependencies]
+tokio-test.workspace = true

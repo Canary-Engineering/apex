@@ -1,0 +1,136 @@
+# Canary Apex
+
+**Canary Apex** is an open-source **vehicle ECU toolkit** for BMW engines: flash, backup, monitor, and validate tunes.
+
+[![License: Apache-2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
+
+---
+
+## What is this?
+
+**Canary Apex** is a Rust workspace that implements the **vehicle logistics layer** for BMW ECU communication. It sits between the physical adapter (K+DCAN cable, WiFi adapter, etc.) and your application: diagnostic protocols (UDS/KWP), security access, flash and backup flows, live data, and tune format handling.
+
+- **Library only:** no UI, no licensing, no tune catalog. Your app (mobile, desktop, or CLI) depends on these crates and calls the APIs.
+- **Adapter-agnostic:** implement the `Transport` trait for your hardware; all protocol and flash logic works on top.
+
+---
+
+## Workspace crates
+
+| Crate | Purpose |
+|-------|---------|
+| **apex-common** | Shared types: `EcuType`, `EngineFamily`, `EcuMemoryMap`, errors, progress reporting |
+| **apex-transport** | `Transport` trait: connect, send/receive raw frames; the adapter boundary |
+| **apex-uds** | UDS (ISO 14229): session control, security access (seed/key), data/transfer/DTC |
+| **apex-adapter** | Concrete transports: K+DCAN over FTDI (`serial` feature), WiFi adapter stub |
+| **apex-flash** | Full flash flow: programming session → security access → download → transfer data → exit |
+| **apex-backup** | ECU backup (request upload + read) and restore (calls flash) |
+| **apex-metrics** | Live monitoring (DIDs), CSV and common log format export, DTC read/clear |
+| **apex-tune-format** | Tune/map binary parsing and validation |
+
+All crates depend on **apex-common**. See [ARCHITECTURE.md](ARCHITECTURE.md) for the dependency graph and data flow.
+
+---
+
+## Quick start
+
+**Prerequisites:** Rust 1.75+ ([rustup](https://rustup.rs))
+
+```bash
+cargo build
+cargo test
+cargo doc --open   # browse API docs
+```
+
+**Using the library:** Add the crates you need to your `Cargo.toml` (e.g. `apex-flash`, `apex-uds`, `apex-adapter` with feature `serial`). Create a `Transport` (e.g. `FtdiAdapter`), wrap it in `UdsClient`, then call `apex_flash::flash_ecu` or `apex_backup::create_backup`. See each crate's `lib.rs` and docs for details.
+
+---
+
+## Tune-related features (what's supported so far)
+
+**Flash options (from RE)**
+`apex-flash` defines a comprehensive set of calibration flash options derived from reverse engineering the flasher APK (`Common.dll` string table). Every `FlashOpt_*` key in the binary maps to a variant in `FlashOption`. Options are applied through a **patch pipeline** before writing: if `FlashConfig.options` is non-empty the calibration buffer is patched in place; if any option is not yet implemented for the connected ROM, the flash fails with `OptionPatchNotImplemented`. Patch addresses are ROM-specific and must come from RE or a patch database; the pipeline and per-option stubs are in place.
+
+| Category | Options |
+|----------|--------|
+| **Exhaust / sound** | Burble (OEM/Softer/Soft/Med/Hard), ColdStartReduction, ExhaustFlap, StartupRoar, OpfDelete, ShutterFlaps, ShiftBrap |
+| **Performance** | VmaxRemoval, BoostPerGear, TorquePerGear, CoolantTarget (Stock/Sport/Track), Air2WaterCooling, Antilag (Off/On/BurbleTune) |
+| **Throttle** | LinearThrottle, ThrottleLag (Stock/NoLag), PedalMapping |
+| **Idle / launch** | IdleRpm, LaunchRpm (RPM + speed + limits), RevMatch (Stock/Disabled/DSC/Eco/Sport/Sport+) |
+| **Transmission** | KickdownDisable, ShiftBogFix, TcuLimiterDelete, MsaDisable |
+| **Sensors / hardware** | TmapSensor, HpfpUpgrade, AftermarketIgnitionCoils, AftermarketInjectors, SingleBankFueling, OscillationFix, NxmOilPressure, AdvO2Kit, ExhaustSetup (OEM/Aftermarket) |
+| **Safety / knock** | PiSafetyCoilCut, DesensitizeKnock, KnockCel, WastegateRattleFix (LessRattle/LessLag) |
+| **Counter** | FlashCounterReset (Reset/Freeze) |
+| **FlexFuel** | FlexFuel (Standard/CANBUS ECA, blend maps) |
+| **MultiMap** | ActiveMapSlot |
+| **Live / wheel** | WheelControl (mapswitch/wheel/cruise/BC), IDriveGauges, RadioOffDuringMapswitch |
+| **Other** | MacSolenoid, Lpg, NoLiftShift, Aggro, EnableStandstill |
+
+**MultiMap / map switching**
+`apex-common::multimap` provides `MapSlot`, `MapSwitchRequest`, `MultiMapCapability`, and `multimap_capability(engine_family)`. Runtime map switching uses UDS RoutineControl (0x31): `UdsClient::start_routine(routine_id, params)` (e.g. one byte = active map index). Steering wheel button and cruise-control mapswitching is supported via the `WheelControl` option. Routine IDs are ROM-specific; see `apex_uds::routine::ROUTINE_ID_SET_ACTIVE_MAP` as placeholder.
+
+**Tune file format (from RE)**
+Reverse engineering the flasher APK revealed that **tune files are raw calibration BIN data:** there is no custom container header or magic bytes. A `.bin` tune file is simply the calibration region bytes (e.g. 192 KB for B58 MG1).
+
+Validation (matching the flasher's behavior):
+1. **WRONG_BINSIZE:** file size must exactly match the ECU calibration region size.
+2. **WRONG_CRC:** CRC-32 (IEEE 802.3) integrity check.
+3. **VIN_MISMATCH:** VIN embedded at ROM-specific offset must match the target vehicle.
+
+Additional findings:
+- **Transfer compression**: UCL NRV2B-99 (`libNRVcomp.so`) compresses data during OBD transfer: the `.bin` files on disk are NOT compressed.
+- **OTS map signing**: Off-the-shelf maps have RSA signatures; custom/tuner maps do not.
+- **Write types**: Full (program+cal), Long, Map (cal-only), StockMap, StockEraseUnlock, StockKeepUnlock.
+
+Supported parse paths in `apex-tune-format`:
+- **APEX container**: Our own format: magic "APEX", version, engine byte, size, CRC-32, payload. Use `parse_tune` / `build_apex_tune`.
+- **Raw calibration**: Headerless `.bin` (the standard tune file format). Use `parse_tune_raw(data, engine_family)`.
+- **VIN extraction/validation**: `extract_vin(cal, offset)`, `validate_vin(cal, offset, expected_vin)`.
+
+**DTC and data**
+- **Read/clear DTCs:** `apex_uds::UdsClient::read_dtc_information` and `clear_diagnostic_information`; `apex_metrics::dtc_service::read_all_dtcs` / `clear_all_dtcs` wrap them with response parsing.
+- **Read/write by DID:** `read_data_by_identifier(did)` and `write_data_by_identifier(did, data)` on `UdsClient` for live data and adaptations (adaptations reset procedure is engine-specific and not yet implemented).
+
+---
+
+## B58 Gen1 (MG1) flash readiness
+
+The stack is in place for **bench-unlocked** B58 Gen1 ECUs:
+
+- MG1 memory map (calibration 0x810000, 192 KB, 1 KB transfer)
+- CRC 4-byte seed/key (Mg1KeyDerivation, matches community reference)
+- Flow: programming session → security access 0x01/0x02 → request download → transfer data → transfer exit
+
+**You must:** use an ECU that is already bench-unlocked (one-time physical step); use a K+DCAN adapter and build `apex-adapter` with feature `serial` for desktop; ensure a stock backup exists before flashing. An optional **erase** step (UDS RoutineControl 0xFF02) before download is not yet implemented; add it if your ECU requires it.
+
+---
+
+## Supported engines
+
+**B58 is the initial target.** Other families are in scope with the same pattern (memory map + key derivation per ECU type).
+
+| Engine | ECU type | Protocol | Notes |
+|--------|----------|----------|--------|
+| B58 | MG1 | UDS | Bench unlock required |
+| N54 | MSD80/81 | KWP2000 | XOR seed/key |
+| N55, S55 | MEVD17.2 | UDS | CRC seed/key |
+| S58 | MD1 | UDS | Bench unlock required |
+| B48 Gen2, S63, N13 | MG1 / MEVD17.2 | UDS | As per ECU type |
+
+---
+
+## Contributing
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) for code style, tests, and how to submit changes.
+
+---
+
+## Disclaimer
+
+This software is for **educational and research purposes**. Modifying vehicle ECU software can cause engine damage, void warranties, and violate emissions regulations. Use at your own risk. The authors are not liable for any damage to vehicles, ECUs, or other property.
+
+---
+
+## License
+
+[Apache License, Version 2.0](LICENSE).

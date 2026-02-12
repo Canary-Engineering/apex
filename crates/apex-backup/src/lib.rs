@@ -1,0 +1,207 @@
+//! # apex-backup
+//!
+//! ECU backup (full ROM dump) and restore-to-stock operations.
+//!
+//! Uses UDS RequestUpload (0x35) + TransferData (0x36) to read the
+//! calibration area. Restore uses the same flash flow as apex-flash.
+
+use apex_common::{CanaryError, EcuId, EcuType, ProgressCallback, ProgressEvent, ProgressPhase};
+use apex_transport::Transport;
+use chrono::Utc;
+use serde::{Deserialize, Serialize};
+
+/// A complete ECU backup with metadata.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EcuBackup {
+    /// The ECU this backup was taken from.
+    pub ecu_id: EcuId,
+    /// When the backup was created.
+    pub created_at: chrono::DateTime<Utc>,
+    /// CRC32 checksum of the raw backup data.
+    pub checksum: u32,
+    /// Size of the backup data in bytes.
+    pub size: u32,
+    /// Raw backup data (calibration area bytes).
+    #[serde(skip)]
+    pub data: Vec<u8>,
+}
+
+/// Check whether a valid stock backup exists for the given ECU.
+pub fn verify_backup_exists<F>(ecu_id: &EcuId, checker: F) -> bool
+where
+    F: FnOnce(&EcuId) -> bool,
+{
+    checker(ecu_id)
+}
+
+/// Read the full calibration area from the ECU (create a stock backup).
+///
+/// Uses UDS RequestUpload (0x35) + TransferData (0x36) in blocks,
+/// then RequestTransferExit (0x37).
+pub async fn create_backup<T: Transport>(
+    uds: &apex_uds::UdsClient<T>,
+    ecu_id: &EcuId,
+    progress: Option<&dyn ProgressCallback>,
+) -> Result<EcuBackup, CanaryError> {
+    let ecu_type = EcuType::from_engine_family(ecu_id.engine_family);
+    let map = ecu_type.memory_map();
+    let cal = map
+        .calibration_sector()
+        .ok_or_else(|| CanaryError::Internal("no calibration sector".into()))?;
+
+    if let Some(cb) = progress {
+        cb.on_progress(ProgressEvent {
+            phase: ProgressPhase::Reading,
+            current_step: 0,
+            total_steps: 0,
+            message: Some("Requesting upload...".into()),
+        });
+    }
+
+    uds.request_upload(cal.start, cal.size).await?;
+
+    let transfer_size = map.transfer_size as usize;
+    let total_blocks = (cal.size as usize).div_ceil(transfer_size);
+    let mut data = Vec::with_capacity(cal.size as usize);
+    let mut remaining = cal.size as usize;
+
+    for i in 0..total_blocks {
+        if let Some(cb) = progress {
+            cb.on_progress(ProgressEvent {
+                phase: ProgressPhase::Reading,
+                current_step: i as u32,
+                total_steps: total_blocks as u32,
+                message: Some(format!("Reading block {}/{}", i + 1, total_blocks)),
+            });
+        }
+        let block_counter = ((i % 255) + 1) as u8;
+        let chunk = uds.transfer_data_read(block_counter).await?;
+        let take = remaining.min(chunk.len());
+        data.extend_from_slice(&chunk[..take]);
+        remaining = remaining.saturating_sub(take);
+    }
+
+    uds.request_transfer_exit().await?;
+
+    let checksum = apex_tune_format::crc32(&data);
+
+    if let Some(cb) = progress {
+        cb.on_progress(ProgressEvent {
+            phase: ProgressPhase::Complete,
+            current_step: total_blocks as u32,
+            total_steps: total_blocks as u32,
+            message: Some("Backup complete.".into()),
+        });
+    }
+
+    Ok(EcuBackup {
+        ecu_id: ecu_id.clone(),
+        created_at: Utc::now(),
+        checksum,
+        size: data.len() as u32,
+        data,
+    })
+}
+
+/// Restore a stock backup to the ECU.
+///
+/// Uses the same flash flow as apex-flash with the backup data.
+pub async fn restore_stock<T: Transport>(
+    uds: &mut apex_uds::UdsClient<T>,
+    backup: &EcuBackup,
+    progress: Option<&dyn ProgressCallback>,
+) -> Result<(), CanaryError> {
+    let config = apex_flash::FlashConfig {
+        ecu_id: backup.ecu_id.clone(),
+        tune_data: backup.data.clone(),
+        backup_verified: true,
+        options: vec![],
+    };
+    apex_flash::flash_ecu(uds, &config, progress).await?;
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use apex_common::EngineFamily;
+    use apex_test_utils::{
+        script_successful_backup, test_ecu_id, MockTransport, TestProgressCallback,
+    };
+    use apex_uds::UdsClient;
+
+    #[test]
+    fn verify_backup_exists_true() {
+        let ecu_id = test_ecu_id(EngineFamily::B58);
+        assert!(verify_backup_exists(&ecu_id, |_| true));
+    }
+
+    #[test]
+    fn verify_backup_exists_false() {
+        let ecu_id = test_ecu_id(EngineFamily::B58);
+        assert!(!verify_backup_exists(&ecu_id, |_| false));
+    }
+
+    #[tokio::test]
+    async fn create_backup_happy_path_b58() {
+        let mock = MockTransport::new();
+        script_successful_backup(&mock, EngineFamily::B58);
+
+        let cb = TestProgressCallback::new();
+        let uds = UdsClient::new(mock.clone());
+        let ecu_id = test_ecu_id(EngineFamily::B58);
+
+        let backup = create_backup(&uds, &ecu_id, Some(&cb)).await.unwrap();
+        assert_eq!(backup.ecu_id, ecu_id);
+        assert!(!backup.data.is_empty());
+        assert!(backup.size > 0);
+        assert_eq!(backup.checksum, apex_tune_format::crc32(&backup.data));
+        assert!(cb.event_count() > 0, "should have progress events");
+    }
+
+    #[tokio::test]
+    async fn create_backup_happy_path_n55() {
+        let mock = MockTransport::new();
+        script_successful_backup(&mock, EngineFamily::N55);
+
+        let uds = UdsClient::new(mock);
+        let ecu_id = test_ecu_id(EngineFamily::N55);
+
+        let backup = create_backup(&uds, &ecu_id, None).await.unwrap();
+        assert_eq!(backup.ecu_id.engine_family, EngineFamily::N55);
+        assert!(!backup.data.is_empty());
+    }
+
+    #[test]
+    fn ecu_backup_metadata_serde() {
+        let backup = EcuBackup {
+            ecu_id: test_ecu_id(EngineFamily::B58),
+            created_at: Utc::now(),
+            checksum: 0xDEADBEEF,
+            size: 196608,
+            data: vec![0xAB; 100], // skipped by serde
+        };
+        let json = serde_json::to_string(&backup).expect("serialize");
+        let decoded: EcuBackup = serde_json::from_str(&json).expect("deserialize");
+        assert_eq!(decoded.checksum, 0xDEADBEEF);
+        assert_eq!(decoded.size, 196608);
+        assert!(decoded.data.is_empty(), "data should be skipped by serde");
+    }
+
+    #[tokio::test]
+    async fn create_backup_nrc_error_propagates() {
+        let mock = MockTransport::new();
+        // Script NRC for request_upload
+        mock.push_nrc(0x35, 0x22); // conditionsNotCorrect
+
+        let uds = UdsClient::new(mock);
+        let ecu_id = test_ecu_id(EngineFamily::B58);
+        let err = create_backup(&uds, &ecu_id, None).await.unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("negative response"), "got: {msg}");
+    }
+}

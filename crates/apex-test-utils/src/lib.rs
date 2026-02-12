@@ -1,0 +1,299 @@
+//! # apex-test-utils
+//!
+//! Shared test utilities for the Canary Apex workspace.
+//!
+//! Provides [`MockTransport`] — a configurable fake transport that records
+//! requests and plays back scripted responses, enabling unit and integration
+//! tests of UDS, flash, backup, and metrics code without real hardware.
+//!
+//! Also provides test fixture helpers for constructing common test data
+//! (calibration buffers, ECU IDs, tune files, etc.).
+
+use std::net::IpAddr;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use bytes::Bytes;
+
+use apex_common::{
+    CanaryError, EcuId, EcuType, EngineFamily, Platform, ProgressCallback, ProgressEvent,
+};
+use apex_transport::{AdapterInfo, ConnectionType, Transport};
+
+// ---------------------------------------------------------------------------
+// MockTransport
+// ---------------------------------------------------------------------------
+
+/// A scripted mock transport for testing UDS/flash/backup/metrics logic.
+///
+/// # Usage
+///
+/// ```rust,ignore
+/// let mut mock = MockTransport::new();
+/// // Script a positive response to DiagnosticSessionControl
+/// mock.push_response(Ok(Bytes::from_static(&[0x50, 0x02])));
+/// // Script a positive response to SecurityAccess RequestSeed
+/// mock.push_response(Ok(Bytes::from_static(&[0x67, 0x01, 0x12, 0x34, 0x56, 0x78])));
+/// // Script a positive response to SecurityAccess SendKey
+/// mock.push_response(Ok(Bytes::from_static(&[0x67, 0x02])));
+/// ```
+///
+/// Responses are consumed FIFO. If no responses remain when a request is made,
+/// the mock returns a timeout error.
+///
+/// All requests are recorded and can be inspected via [`MockTransport::requests`].
+#[derive(Debug, Clone)]
+pub struct MockTransport {
+    inner: Arc<Mutex<MockState>>,
+}
+
+#[derive(Debug)]
+struct MockState {
+    connected: bool,
+    responses: Vec<Result<Bytes, CanaryError>>,
+    requests: Vec<Bytes>,
+    adapter_info: AdapterInfo,
+}
+
+impl MockTransport {
+    /// Create a new mock transport with no scripted responses.
+    pub fn new() -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(MockState {
+                connected: true,
+                responses: Vec::new(),
+                requests: Vec::new(),
+                adapter_info: AdapterInfo {
+                    name: "Mock Adapter".into(),
+                    connection_type: ConnectionType::Wifi {
+                        address: "192.168.4.1".parse::<IpAddr>().unwrap(),
+                        port: 35000,
+                    },
+                    firmware_version: Some("1.0.0-test".into()),
+                    identifier: Some("MOCK-001".into()),
+                },
+            })),
+        }
+    }
+
+    /// Push a scripted response (consumed FIFO on next `send_receive`).
+    pub fn push_response(&self, response: Result<Bytes, CanaryError>) {
+        self.inner.lock().unwrap().responses.push(response);
+    }
+
+    /// Push a positive UDS response from raw bytes.
+    pub fn push_ok(&self, data: &[u8]) {
+        self.push_response(Ok(Bytes::copy_from_slice(data)));
+    }
+
+    /// Push a UDS negative response (0x7F service NRC).
+    pub fn push_nrc(&self, service: u8, nrc: u8) {
+        self.push_response(Ok(Bytes::from(vec![0x7F, service, nrc])));
+    }
+
+    /// Push an adapter-level error.
+    pub fn push_error(&self, err: CanaryError) {
+        self.push_response(Err(err));
+    }
+
+    /// Push `n` identical positive responses.
+    pub fn push_ok_n(&self, data: &[u8], n: usize) {
+        for _ in 0..n {
+            self.push_ok(data);
+        }
+    }
+
+    /// Get a clone of all recorded requests.
+    pub fn requests(&self) -> Vec<Bytes> {
+        self.inner.lock().unwrap().requests.clone()
+    }
+
+    /// Get the number of recorded requests.
+    pub fn request_count(&self) -> usize {
+        self.inner.lock().unwrap().requests.len()
+    }
+
+    /// Get the number of remaining scripted responses.
+    pub fn remaining_responses(&self) -> usize {
+        self.inner.lock().unwrap().responses.len()
+    }
+
+    /// Force the mock into connected or disconnected state.
+    pub fn set_connected(&self, connected: bool) {
+        self.inner.lock().unwrap().connected = connected;
+    }
+}
+
+impl Default for MockTransport {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Transport for MockTransport {
+    async fn discover(&self) -> Result<Vec<AdapterInfo>, CanaryError> {
+        let state = self.inner.lock().unwrap();
+        Ok(vec![state.adapter_info.clone()])
+    }
+
+    async fn connect(&mut self) -> Result<(), CanaryError> {
+        self.inner.lock().unwrap().connected = true;
+        Ok(())
+    }
+
+    async fn disconnect(&mut self) -> Result<(), CanaryError> {
+        self.inner.lock().unwrap().connected = false;
+        Ok(())
+    }
+
+    fn is_connected(&self) -> bool {
+        self.inner.lock().unwrap().connected
+    }
+
+    async fn send_receive(
+        &self,
+        request: &Bytes,
+        _timeout: Duration,
+    ) -> Result<Bytes, CanaryError> {
+        let mut state = self.inner.lock().unwrap();
+        state.requests.push(request.clone());
+        if state.responses.is_empty() {
+            return Err(CanaryError::Timeout { timeout_ms: 5000 });
+        }
+        state.responses.remove(0)
+    }
+
+    async fn send(&self, request: &Bytes) -> Result<(), CanaryError> {
+        self.inner.lock().unwrap().requests.push(request.clone());
+        Ok(())
+    }
+
+    fn adapter_info(&self) -> Option<&AdapterInfo> {
+        // Cannot return a reference to data behind a Mutex; return None.
+        // Use discover() or requests() for inspection.
+        None
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Test fixtures
+// ---------------------------------------------------------------------------
+
+/// Build a test [`EcuId`] for the given engine family.
+pub fn test_ecu_id(engine_family: EngineFamily) -> EcuId {
+    EcuId {
+        engine_family,
+        platform: Platform::GSeries,
+        hw_part_number: "8631711".into(),
+        sw_version: "1.0.0-test".into(),
+        raw_ident: vec![0x01, 0x02, 0x03, 0x04],
+    }
+}
+
+/// Build a calibration buffer filled with `fill_byte`, sized for the given engine family.
+pub fn test_calibration_data(engine_family: EngineFamily, fill_byte: u8) -> Vec<u8> {
+    let ecu_type = EcuType::from_engine_family(engine_family);
+    let map = ecu_type.memory_map();
+    let cal = map.calibration_sector().expect("no calibration sector");
+    vec![fill_byte; cal.size as usize]
+}
+
+/// Build a calibration buffer for the given engine family with a valid VIN at `vin_offset`.
+pub fn test_calibration_with_vin(
+    engine_family: EngineFamily,
+    vin: &str,
+    vin_offset: usize,
+) -> Vec<u8> {
+    let mut data = test_calibration_data(engine_family, 0x00);
+    if vin_offset + vin.len() <= data.len() {
+        data[vin_offset..vin_offset + vin.len()].copy_from_slice(vin.as_bytes());
+    }
+    data
+}
+
+/// Script the mock transport for a successful flash sequence (B58 MG1).
+///
+/// Scripts: enter_session ok, security_access (seed + key) ok,
+/// request_download ok, N transfer_data blocks ok, transfer_exit ok.
+pub fn script_successful_flash(mock: &MockTransport, engine_family: EngineFamily) {
+    let ecu_type = EcuType::from_engine_family(engine_family);
+    let map = ecu_type.memory_map();
+    let cal = map.calibration_sector().expect("no calibration sector");
+    let transfer_size = map.transfer_size as usize;
+    let total_blocks = (cal.size as usize).div_ceil(transfer_size);
+
+    // DiagnosticSessionControl positive response (0x50 + sub)
+    mock.push_ok(&[0x50, 0x02]);
+    // SecurityAccess RequestSeed positive response (0x67 + sub + seed)
+    mock.push_ok(&[0x67, 0x01, 0x12, 0x34, 0x56, 0x78]);
+    // SecurityAccess SendKey positive response
+    mock.push_ok(&[0x67, 0x02]);
+    // RequestDownload positive response (0x74 + length format)
+    mock.push_ok(&[0x74, 0x20, (transfer_size >> 8) as u8, transfer_size as u8]);
+    // TransferData blocks
+    for _ in 0..total_blocks {
+        mock.push_ok(&[0x76, 0x01]);
+    }
+    // RequestTransferExit
+    mock.push_ok(&[0x77]);
+}
+
+/// Script the mock transport for a successful backup sequence.
+pub fn script_successful_backup(mock: &MockTransport, engine_family: EngineFamily) {
+    let ecu_type = EcuType::from_engine_family(engine_family);
+    let map = ecu_type.memory_map();
+    let cal = map.calibration_sector().expect("no calibration sector");
+    let transfer_size = map.transfer_size as usize;
+    let total_blocks = (cal.size as usize).div_ceil(transfer_size);
+
+    // RequestUpload positive response
+    mock.push_ok(&[0x75, 0x20, (transfer_size >> 8) as u8, transfer_size as u8]);
+    // TransferData blocks (read) — each returns block counter + data
+    for _ in 0..total_blocks {
+        let mut resp = vec![0x76, 0x01];
+        resp.extend(vec![0xAB; transfer_size]);
+        mock.push_response(Ok(Bytes::from(resp)));
+    }
+    // RequestTransferExit
+    mock.push_ok(&[0x77]);
+}
+
+// ---------------------------------------------------------------------------
+// TestProgressCallback
+// ---------------------------------------------------------------------------
+
+/// A simple progress callback that collects all events for test assertions.
+pub struct TestProgressCallback {
+    events: Arc<Mutex<Vec<ProgressEvent>>>,
+}
+
+impl TestProgressCallback {
+    /// Create a new test progress callback.
+    pub fn new() -> Self {
+        Self {
+            events: Arc::new(Mutex::new(Vec::new())),
+        }
+    }
+
+    /// Get a clone of all recorded progress events.
+    pub fn events(&self) -> Vec<ProgressEvent> {
+        self.events.lock().unwrap().clone()
+    }
+
+    /// Get the number of recorded events.
+    pub fn event_count(&self) -> usize {
+        self.events.lock().unwrap().len()
+    }
+}
+
+impl Default for TestProgressCallback {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ProgressCallback for TestProgressCallback {
+    fn on_progress(&self, event: ProgressEvent) {
+        self.events.lock().unwrap().push(event);
+    }
+}

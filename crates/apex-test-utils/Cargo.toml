@@ -1,0 +1,16 @@
+[package]
+name = "apex-test-utils"
+description = "Shared test utilities: MockTransport, test helpers, fixtures"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+# This crate is only used in tests — never published.
+publish = false
+
+[dependencies]
+apex-common.workspace = true
+apex-transport.workspace = true
+tokio.workspace = true
+bytes.workspace = true

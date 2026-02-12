@@ -1,0 +1,602 @@
+//! # apex-uds
+//!
+//! UDS (Unified Diagnostic Services) protocol layer for BMW ECU communication.
+//!
+//! This crate implements the ISO 14229 UDS protocol on top of the
+//! `apex-transport` abstraction. All higher crates (`apex-flash`,
+//! `apex-backup`, `apex-metrics`) use this instead of sending raw bytes.
+//!
+//! ## Supported UDS services
+//!
+//! | Service ID | Name | Module |
+//! |------------|------|--------|
+//! | 0x10 | DiagnosticSessionControl | [`session`] |
+//! | 0x11 | ECUReset | [`session`] |
+//! | 0x22 | ReadDataByIdentifier | [`data`] |
+//! | 0x27 | SecurityAccess | [`security_access`] |
+//! | 0x2E | WriteDataByIdentifier | [`data`] |
+//! | 0x34 | RequestDownload | [`transfer`] |
+//! | 0x36 | TransferData | [`transfer`] |
+//! | 0x37 | RequestTransferExit | [`transfer`] |
+//! | 0x3E | TesterPresent | [`session`] |
+//! | 0x14 | ClearDiagnosticInformation | [`dtc`] |
+//! | 0x19 | ReadDTCInformation | [`dtc`] |
+//! | 0x31 | RoutineControl | [`routine`] |
+
+pub mod data;
+pub mod dtc;
+pub mod keys;
+pub mod routine;
+pub mod security_access;
+pub mod session;
+pub mod transfer;
+
+use std::time::Duration;
+
+use apex_common::CanaryError;
+use apex_transport::Transport;
+use bytes::Bytes;
+
+/// Default UDS response timeout.
+const DEFAULT_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// UDS Negative Response service ID.
+const NRC_SERVICE_ID: u8 = 0x7F;
+
+/// A UDS client bound to a [`Transport`] implementation.
+///
+/// Provides typed methods for each UDS service, handling request construction,
+/// response parsing, negative response detection, and tester-present keepalive.
+///
+/// The client is generic over the transport type `T`, which must implement
+/// [`Transport`]. This avoids dyn-compatibility issues with async traits.
+///
+/// # Example
+///
+/// ```rust,ignore
+/// use apex_uds::UdsClient;
+/// use apex_uds::session::DiagnosticSession;
+///
+/// // With any type that implements apex_transport::Transport:
+/// let client = UdsClient::new(adapter);
+/// ```
+pub struct UdsClient<T: Transport> {
+    transport: T,
+    /// Current diagnostic session type.
+    current_session: session::DiagnosticSession,
+    /// Default timeout for UDS requests.
+    timeout: Duration,
+}
+
+impl<T: Transport> UdsClient<T> {
+    /// Create a new UDS client using the given transport.
+    ///
+    /// The client starts in the `DiagnosticSession::Default` session.
+    /// Call `enter_session` (when implemented) to switch to extended
+    /// or programming sessions as needed.
+    pub fn new(transport: T) -> Self {
+        Self {
+            transport,
+            current_session: session::DiagnosticSession::Default,
+            timeout: DEFAULT_TIMEOUT,
+        }
+    }
+
+    /// Set the default timeout for UDS requests.
+    pub fn set_timeout(&mut self, timeout: Duration) {
+        self.timeout = timeout;
+    }
+
+    /// Get the current diagnostic session type.
+    pub fn current_session(&self) -> session::DiagnosticSession {
+        self.current_session
+    }
+
+    /// Send a raw UDS request and parse the response.
+    ///
+    /// Handles negative response detection (NRC 0x7F) and converts them
+    /// into [`CanaryError::UdsNegativeResponse`].
+    ///
+    /// # Parameters
+    ///
+    /// - `request`: Raw UDS request bytes (service ID + data).
+    ///
+    /// # Returns
+    ///
+    /// The raw positive response bytes, or an error.
+    pub async fn send_request(&self, request: &[u8]) -> Result<Bytes, CanaryError> {
+        let request_bytes = Bytes::copy_from_slice(request);
+        let response: Bytes = self
+            .transport
+            .send_receive(&request_bytes, self.timeout)
+            .await?;
+
+        // Check for negative response (0x7F <service> <NRC>)
+        if response.len() >= 3 && response[0] == NRC_SERVICE_ID {
+            let service = response[1];
+            let nrc = response[2];
+            let description = describe_nrc(nrc);
+            return Err(CanaryError::UdsNegativeResponse {
+                service,
+                nrc,
+                description,
+            });
+        }
+
+        Ok(response)
+    }
+
+    /// Enter a diagnostic session (e.g. Programming for flash).
+    pub async fn enter_session(
+        &mut self,
+        session: session::DiagnosticSession,
+    ) -> Result<(), CanaryError> {
+        let req = [
+            session::UDS_DIAGNOSTIC_SESSION_CONTROL,
+            session.sub_function(),
+        ];
+        self.send_request(&req).await?;
+        self.current_session = session;
+        Ok(())
+    }
+
+    /// Perform UDS Security Access (0x27) using the given key derivation.
+    pub async fn security_access(
+        &self,
+        level: security_access::SecurityLevel,
+        key_derivation: &dyn security_access::KeyDerivation,
+    ) -> Result<(), CanaryError> {
+        let seed_sub = level.request_seed_sub();
+        let key_sub = level.send_key_sub();
+        let req = [0x27u8, seed_sub];
+        let resp = self.send_request(&req).await?;
+        if resp.len() < 2 {
+            return Err(CanaryError::Internal(
+                "security access response too short".into(),
+            ));
+        }
+        let seed_len = key_derivation.algorithm().seed_length();
+        if resp.len() < 2 + seed_len {
+            return Err(CanaryError::Internal("seed length mismatch".into()));
+        }
+        let seed = &resp[2..2 + seed_len];
+        let key = key_derivation.derive_key(seed)?;
+        let mut req_key = vec![0x27, key_sub];
+        req_key.extend(&key);
+        self.send_request(&req_key).await?;
+        Ok(())
+    }
+
+    /// Request download (write): prepare ECU to receive data at address.
+    pub async fn request_download(
+        &self,
+        address: u32,
+        size: u32,
+        _data_format: u8,
+    ) -> Result<(), CanaryError> {
+        // AddressAndLengthFormatIdentifier: 0x44 = 4-byte address, 4-byte size
+        let req: Vec<u8> = vec![
+            transfer::REQUEST_DOWNLOAD,
+            0x44,
+            (address >> 24) as u8,
+            (address >> 16) as u8,
+            (address >> 8) as u8,
+            address as u8,
+            (size >> 24) as u8,
+            (size >> 16) as u8,
+            (size >> 8) as u8,
+            size as u8,
+        ];
+        self.send_request(&req).await?;
+        Ok(())
+    }
+
+    /// Request upload (read): prepare ECU to send data from address.
+    pub async fn request_upload(&self, address: u32, size: u32) -> Result<(), CanaryError> {
+        let req = [
+            transfer::REQUEST_UPLOAD,
+            0x44,
+            (address >> 24) as u8,
+            (address >> 16) as u8,
+            (address >> 8) as u8,
+            address as u8,
+            (size >> 24) as u8,
+            (size >> 16) as u8,
+            (size >> 8) as u8,
+            size as u8,
+        ];
+        self.send_request(&req).await?;
+        Ok(())
+    }
+
+    /// Transfer one block of data (write). Block counter is 1-based.
+    pub async fn transfer_data_write(
+        &self,
+        block_counter: u8,
+        data: &[u8],
+    ) -> Result<(), CanaryError> {
+        let mut req = vec![transfer::TRANSFER_DATA, block_counter];
+        req.extend(data);
+        self.send_request(&req).await?;
+        Ok(())
+    }
+
+    /// Transfer one block of data (read). Returns the data payload from response.
+    pub async fn transfer_data_read(&self, block_counter: u8) -> Result<Bytes, CanaryError> {
+        let req = [transfer::TRANSFER_DATA, block_counter];
+        let resp = self.send_request(&req).await?;
+        if resp.len() < 2 {
+            return Err(CanaryError::Internal(
+                "transfer data response too short".into(),
+            ));
+        }
+        Ok(resp.slice(2..))
+    }
+
+    /// Request transfer exit to end download/upload.
+    pub async fn request_transfer_exit(&self) -> Result<(), CanaryError> {
+        let req = [transfer::REQUEST_TRANSFER_EXIT];
+        self.send_request(&req).await?;
+        Ok(())
+    }
+
+    /// Start a UDS routine (0x31 0x01). Used e.g. for runtime map switching.
+    /// `routine_id` is ROM-specific (see [`routine::ROUTINE_ID_SET_ACTIVE_MAP`] as placeholder).
+    /// `params` are routine-specific (e.g. one byte = active map slot index).
+    pub async fn start_routine(
+        &self,
+        routine_id: u16,
+        params: &[u8],
+    ) -> Result<Bytes, CanaryError> {
+        let mut req = vec![routine::ROUTINE_CONTROL, routine::START_ROUTINE];
+        req.push((routine_id >> 8) as u8);
+        req.push(routine_id as u8);
+        req.extend(params);
+        self.send_request(&req).await
+    }
+
+    /// Read data by identifier (0x22). Returns the raw response payload after the DID echo.
+    pub async fn read_data_by_identifier(&self, did: u16) -> Result<Bytes, CanaryError> {
+        let req = [data::READ_DATA_BY_ID, (did >> 8) as u8, did as u8];
+        let resp = self.send_request(&req).await?;
+        if resp.len() < 4 {
+            return Err(CanaryError::Internal(
+                "readDataByIdentifier response too short".into(),
+            ));
+        }
+        Ok(resp.slice(4..))
+    }
+
+    /// Write data by identifier (0x2E).
+    pub async fn write_data_by_identifier(&self, did: u16, data: &[u8]) -> Result<(), CanaryError> {
+        let mut req = vec![data::WRITE_DATA_BY_ID, (did >> 8) as u8, did as u8];
+        req.extend(data);
+        self.send_request(&req).await?;
+        Ok(())
+    }
+
+    /// Read DTC information (0x19). Returns raw response (service echo + sub-function echo + data).
+    pub async fn read_dtc_information(
+        &self,
+        report_type: dtc::DtcReportType,
+        status_mask: u8,
+    ) -> Result<Bytes, CanaryError> {
+        let req = [dtc::READ_DTC_INFO, report_type.sub_function(), status_mask];
+        self.send_request(&req).await
+    }
+
+    /// Clear diagnostic information (0x14). Use group 0xFFFFFF to clear all DTCs.
+    pub async fn clear_diagnostic_information(&self, group_of_dtc: u32) -> Result<(), CanaryError> {
+        let req = [
+            dtc::CLEAR_DTC,
+            (group_of_dtc >> 16) as u8,
+            (group_of_dtc >> 8) as u8,
+            group_of_dtc as u8,
+        ];
+        self.send_request(&req).await?;
+        Ok(())
+    }
+
+    /// Get a reference to the underlying transport.
+    pub fn transport(&self) -> &T {
+        &self.transport
+    }
+
+    /// Get a mutable reference to the underlying transport.
+    pub fn transport_mut(&mut self) -> &mut T {
+        &mut self.transport
+    }
+}
+
+/// Translate a UDS Negative Response Code (NRC) into a human-readable description.
+fn describe_nrc(nrc: u8) -> String {
+    match nrc {
+        0x10 => "General reject".into(),
+        0x11 => "Service not supported".into(),
+        0x12 => "Sub-function not supported".into(),
+        0x13 => "Incorrect message length or invalid format".into(),
+        0x14 => "Response too long".into(),
+        0x21 => "Busy - repeat request".into(),
+        0x22 => "Conditions not correct".into(),
+        0x24 => "Request sequence error".into(),
+        0x25 => "No response from sub-net component".into(),
+        0x26 => "Failure prevents execution of requested action".into(),
+        0x31 => "Request out of range".into(),
+        0x33 => "Security access denied".into(),
+        0x35 => "Invalid key".into(),
+        0x36 => "Exceeded number of attempts".into(),
+        0x37 => "Required time delay not expired".into(),
+        0x70 => "Upload/download not accepted".into(),
+        0x71 => "Transfer data suspended".into(),
+        0x72 => "General programming failure".into(),
+        0x73 => "Wrong block sequence counter".into(),
+        0x78 => "Request correctly received - response pending".into(),
+        0x7E => "Sub-function not supported in active session".into(),
+        0x7F => "Service not supported in active session".into(),
+        _ => format!("Unknown NRC 0x{nrc:02X}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use apex_test_utils::MockTransport;
+
+    #[test]
+    fn nrc_descriptions_are_populated() {
+        assert_eq!(describe_nrc(0x33), "Security access denied");
+        assert_eq!(describe_nrc(0x35), "Invalid key");
+        assert!(describe_nrc(0xFF).starts_with("Unknown"));
+    }
+
+    #[test]
+    fn nrc_descriptions_cover_all_known() {
+        let known_nrcs: &[(u8, &str)] = &[
+            (0x10, "General reject"),
+            (0x11, "Service not supported"),
+            (0x12, "Sub-function not supported"),
+            (0x13, "Incorrect message length"),
+            (0x14, "Response too long"),
+            (0x21, "Busy"),
+            (0x22, "Conditions not correct"),
+            (0x24, "Request sequence error"),
+            (0x25, "No response from sub-net"),
+            (0x26, "Failure prevents"),
+            (0x31, "Request out of range"),
+            (0x33, "Security access denied"),
+            (0x35, "Invalid key"),
+            (0x36, "Exceeded number of attempts"),
+            (0x37, "Required time delay"),
+            (0x70, "Upload/download not accepted"),
+            (0x71, "Transfer data suspended"),
+            (0x72, "General programming failure"),
+            (0x73, "Wrong block sequence"),
+            (0x78, "response pending"),
+            (0x7E, "Sub-function not supported in active session"),
+            (0x7F, "Service not supported in active session"),
+        ];
+        for &(nrc, expected_substr) in known_nrcs {
+            let desc = describe_nrc(nrc);
+            assert!(
+                desc.contains(expected_substr),
+                "NRC 0x{nrc:02X}: expected '{expected_substr}' in '{desc}'"
+            );
+        }
+    }
+
+    #[test]
+    fn uds_client_default_session() {
+        let mock = MockTransport::new();
+        let client = UdsClient::new(mock);
+        assert_eq!(
+            client.current_session(),
+            session::DiagnosticSession::Default
+        );
+    }
+
+    #[test]
+    fn uds_client_set_timeout() {
+        let mock = MockTransport::new();
+        let mut client = UdsClient::new(mock);
+        client.set_timeout(Duration::from_secs(10));
+        // No panic = success
+    }
+
+    #[tokio::test]
+    async fn send_request_positive_response() {
+        let mock = MockTransport::new();
+        mock.push_ok(&[0x50, 0x02]);
+        let client = UdsClient::new(mock);
+        let resp = client.send_request(&[0x10, 0x02]).await.unwrap();
+        assert_eq!(resp[0], 0x50);
+    }
+
+    #[tokio::test]
+    async fn send_request_negative_response() {
+        let mock = MockTransport::new();
+        mock.push_nrc(0x10, 0x22);
+        let client = UdsClient::new(mock);
+        let err = client.send_request(&[0x10, 0x02]).await.unwrap_err();
+        match err {
+            CanaryError::UdsNegativeResponse { service, nrc, .. } => {
+                assert_eq!(service, 0x10);
+                assert_eq!(nrc, 0x22);
+            }
+            other => panic!("expected UdsNegativeResponse, got: {other}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn enter_session_programming() {
+        let mock = MockTransport::new();
+        mock.push_ok(&[0x50, 0x02]);
+        let mut client = UdsClient::new(mock);
+        client
+            .enter_session(session::DiagnosticSession::Programming)
+            .await
+            .unwrap();
+        assert_eq!(
+            client.current_session(),
+            session::DiagnosticSession::Programming
+        );
+    }
+
+    #[tokio::test]
+    async fn enter_session_extended() {
+        let mock = MockTransport::new();
+        mock.push_ok(&[0x50, 0x03]);
+        let mut client = UdsClient::new(mock);
+        client
+            .enter_session(session::DiagnosticSession::Extended)
+            .await
+            .unwrap();
+        assert_eq!(
+            client.current_session(),
+            session::DiagnosticSession::Extended
+        );
+    }
+
+    #[tokio::test]
+    async fn security_access_xor_b58() {
+        let mock = MockTransport::new();
+        // Seed response: 0x67 0x01 + 4-byte seed
+        mock.push_ok(&[0x67, 0x01, 0x12, 0x34, 0x56, 0x78]);
+        // Key accepted
+        mock.push_ok(&[0x67, 0x02]);
+
+        let client = UdsClient::new(mock.clone());
+        let key_deriv = crate::keys::Mg1KeyDerivation;
+        client
+            .security_access(
+                crate::security_access::SecurityLevel::Programming,
+                &key_deriv,
+            )
+            .await
+            .unwrap();
+
+        let reqs = mock.requests();
+        // First request: 0x27 0x01 (request seed)
+        assert_eq!(reqs[0][0], 0x27);
+        assert_eq!(reqs[0][1], 0x01);
+        // Second request: 0x27 0x02 (send key)
+        assert_eq!(reqs[1][0], 0x27);
+        assert_eq!(reqs[1][1], 0x02);
+    }
+
+    #[tokio::test]
+    async fn read_data_by_identifier() {
+        let mock = MockTransport::new();
+        // Response: echo SID+DID + 2 bytes data
+        mock.push_ok(&[0x62, 0xF1, 0x90, 0x41, 0x42, 0x43]);
+        let client = UdsClient::new(mock);
+        let data = client.read_data_by_identifier(0xF190).await.unwrap();
+        // Should return data after the DID echo (bytes 4+)
+        assert!(!data.is_empty());
+    }
+
+    #[tokio::test]
+    async fn write_data_by_identifier() {
+        let mock = MockTransport::new();
+        mock.push_ok(&[0x6E, 0xF1, 0x90]);
+        let client = UdsClient::new(mock.clone());
+        client
+            .write_data_by_identifier(0xF190, &[0x41, 0x42])
+            .await
+            .unwrap();
+        let reqs = mock.requests();
+        assert_eq!(reqs[0][0], 0x2E); // WriteDataByIdentifier SID
+    }
+
+    #[tokio::test]
+    async fn read_dtc_information() {
+        let mock = MockTransport::new();
+        mock.push_ok(&[0x59, 0x02, 0xFF]);
+        let client = UdsClient::new(mock);
+        let resp = client
+            .read_dtc_information(dtc::DtcReportType::ByStatusMask, 0xFF)
+            .await
+            .unwrap();
+        assert_eq!(resp[0], 0x59);
+    }
+
+    #[tokio::test]
+    async fn clear_dtc_information() {
+        let mock = MockTransport::new();
+        mock.push_ok(&[0x54]);
+        let client = UdsClient::new(mock.clone());
+        client.clear_diagnostic_information(0xFFFFFF).await.unwrap();
+        let reqs = mock.requests();
+        assert_eq!(reqs[0][0], 0x14); // ClearDTC SID
+    }
+
+    #[tokio::test]
+    async fn start_routine() {
+        let mock = MockTransport::new();
+        mock.push_ok(&[0x71, 0x01, 0xFF, 0x00]);
+        let client = UdsClient::new(mock.clone());
+        let resp = client.start_routine(0xFF00, &[]).await.unwrap();
+        assert_eq!(resp[0], 0x71);
+        let reqs = mock.requests();
+        assert_eq!(reqs[0][0], 0x31); // RoutineControl SID
+    }
+
+    #[tokio::test]
+    async fn request_download_and_transfer() {
+        let mock = MockTransport::new();
+        // RequestDownload positive
+        mock.push_ok(&[0x74, 0x20, 0x04, 0x00]);
+        // TransferData positive
+        mock.push_ok(&[0x76, 0x01]);
+        // TransferExit positive
+        mock.push_ok(&[0x77]);
+
+        let client = UdsClient::new(mock.clone());
+        client
+            .request_download(0x810000, 0x30000, 0x00)
+            .await
+            .unwrap();
+        client.transfer_data_write(1, &[0xAA; 1024]).await.unwrap();
+        client.request_transfer_exit().await.unwrap();
+
+        let reqs = mock.requests();
+        assert_eq!(reqs[0][0], 0x34); // RequestDownload
+        assert_eq!(reqs[1][0], 0x36); // TransferData
+        assert_eq!(reqs[2][0], 0x37); // TransferExit
+    }
+
+    #[tokio::test]
+    async fn request_upload_and_read() {
+        let mock = MockTransport::new();
+        mock.push_ok(&[0x75, 0x20, 0x04, 0x00]);
+        // Transfer data read response: counter + data
+        mock.push_ok(&[0x76, 0x01, 0xDE, 0xAD]);
+        mock.push_ok(&[0x77]);
+
+        let client = UdsClient::new(mock.clone());
+        client.request_upload(0x810000, 0x30000).await.unwrap();
+        let data = client.transfer_data_read(1).await.unwrap();
+        assert_eq!(data[0], 0xDE);
+        assert_eq!(data[1], 0xAD);
+        client.request_transfer_exit().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn timeout_when_no_response() {
+        let mock = MockTransport::new();
+        // No responses pushed
+        let client = UdsClient::new(mock);
+        let err = client.send_request(&[0x10, 0x02]).await.unwrap_err();
+        match err {
+            CanaryError::Timeout { .. } => {}
+            other => panic!("expected Timeout, got: {other}"),
+        }
+    }
+
+    #[test]
+    fn transport_access() {
+        let mock = MockTransport::new();
+        let mut client = UdsClient::new(mock);
+        assert!(client.transport().is_connected());
+        let _ = client.transport_mut();
+    }
+}

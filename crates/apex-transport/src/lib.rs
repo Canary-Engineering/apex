@@ -1,0 +1,235 @@
+//! # apex-transport
+//!
+//! Async transport trait for ECU adapter communication.
+//!
+//! This crate defines the [`Transport`] trait — the abstraction layer between
+//! the diagnostic protocol stack (UDS, flash, metrics) and the physical adapter
+//! hardware (WiFi adapter, FTDI/KDCAN USB, future own hardware).
+//!
+//! Adding support for a new adapter means implementing [`Transport`] for it;
+//! no other crate in the workspace needs to change.
+//!
+//! # Architecture
+//!
+//! ```text
+//! ┌─────────────┐   ┌─────────────┐   ┌─────────────┐
+//! │ apex-flash   │   │ apex-backup │   │ apex-metrics │
+//! └──────┬──────┘   └──────┬──────┘   └──────┬──────┘
+//!        │                 │                  │
+//!        └────────┬────────┴──────────────────┘
+//!                 │
+//!          ┌──────▼──────┐
+//!          │   apex-uds   │
+//!          └──────┬──────┘
+//!                 │
+//!        ┌────────▼────────┐    <-- This crate defines this boundary
+//!        │ apex-transport   │
+//!        │   (trait only)   │
+//!        └────────┬────────┘
+//!                 │
+//!          ┌──────▼──────┐
+//!          │ apex-adapter │   WiFi / FTDI / Future
+//!          └─────────────┘
+//! ```
+
+use std::net::IpAddr;
+use std::time::Duration;
+
+use apex_common::CanaryError;
+use bytes::Bytes;
+
+/// Information about a discovered adapter.
+///
+/// Returned by [`Transport::discover`] when scanning for available adapters
+/// on the network or USB bus.
+#[derive(Debug, Clone)]
+pub struct AdapterInfo {
+    /// Human-readable name for this adapter (e.g., "Wireless adapter").
+    pub name: String,
+
+    /// The type of connection this adapter uses.
+    pub connection_type: ConnectionType,
+
+    /// Adapter firmware version, if reported during discovery.
+    pub firmware_version: Option<String>,
+
+    /// Unique identifier for this adapter instance (e.g., serial number, MAC address).
+    pub identifier: Option<String>,
+}
+
+/// How the adapter connects to the host device.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConnectionType {
+    /// WiFi connection (e.g., wireless adapter at 192.168.4.1).
+    Wifi {
+        /// IP address of the adapter.
+        address: IpAddr,
+        /// TCP port number.
+        port: u16,
+    },
+    /// USB connection via FTDI/KDCAN cable.
+    Usb {
+        /// USB vendor ID (e.g., 0x0403 for FTDI).
+        vendor_id: u16,
+        /// USB product ID.
+        product_id: u16,
+    },
+}
+
+/// Async transport trait for sending and receiving raw diagnostic frames.
+///
+/// All communication with the ECU goes through this trait. Implementations
+/// handle the physical connection details (WiFi HTTP, USB serial, etc.)
+/// while the UDS layer and higher crates work with raw byte frames.
+///
+/// # Object Safety
+///
+/// This trait is **object-safe** — it can be used as `Box<dyn Transport>`
+/// or `Arc<dyn Transport>` for runtime adapter selection.
+///
+/// # Implementors
+///
+/// - `apex-adapter::wifi::WifiAdapter` — wireless adapter (192.168.4.1)
+/// - `apex-adapter::ftdi::FtdiAdapter` — KDCAN / FTDI USB
+///
+/// # Example
+///
+/// ```rust,no_run
+/// use apex_transport::{Transport, AdapterInfo};
+///
+/// async fn example<T: Transport>(transport: &T) {
+///     let request = bytes::Bytes::from_static(&[0x10, 0x03]); // DiagnosticSessionControl
+///     match transport.send_receive(&request, std::time::Duration::from_secs(2)).await {
+///         Ok(response) => println!("ECU responded: {:02X?}", response),
+///         Err(e) => eprintln!("Communication error: {e}"),
+///     }
+/// }
+/// ```
+#[allow(async_fn_in_trait)]
+pub trait Transport: Send + Sync {
+    /// Scan for available adapters of this type.
+    ///
+    /// Returns a list of adapters found on the network or USB bus.
+    /// An empty list means no adapters were detected.
+    async fn discover(&self) -> Result<Vec<AdapterInfo>, CanaryError>;
+
+    /// Open a connection to the adapter.
+    ///
+    /// Must be called before [`send_receive`](Transport::send_receive).
+    /// Returns an error if the adapter is unreachable or busy.
+    async fn connect(&mut self) -> Result<(), CanaryError>;
+
+    /// Close the connection to the adapter.
+    ///
+    /// Safe to call multiple times. After disconnect, the transport can
+    /// be reconnected by calling [`connect`](Transport::connect) again.
+    async fn disconnect(&mut self) -> Result<(), CanaryError>;
+
+    /// Check whether the transport is currently connected.
+    fn is_connected(&self) -> bool;
+
+    /// Send a raw diagnostic request and wait for the response.
+    ///
+    /// The `timeout` parameter sets the maximum time to wait for a response
+    /// from the ECU. If the ECU does not respond in time, returns
+    /// [`CanaryError::Timeout`].
+    ///
+    /// # Parameters
+    ///
+    /// - `request`: Raw diagnostic frame bytes (e.g., UDS request PDU).
+    /// - `timeout`: Maximum time to wait for a response.
+    ///
+    /// # Returns
+    ///
+    /// The raw response bytes from the ECU, or an error.
+    async fn send_receive(&self, request: &Bytes, timeout: Duration) -> Result<Bytes, CanaryError>;
+
+    /// Send a raw diagnostic request without waiting for a response.
+    ///
+    /// Used for broadcast messages or fire-and-forget commands
+    /// (e.g., ECU reset where no response is expected).
+    async fn send(&self, request: &Bytes) -> Result<(), CanaryError>;
+
+    /// Get information about the currently connected adapter.
+    ///
+    /// Returns `None` if not connected.
+    fn adapter_info(&self) -> Option<&AdapterInfo>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn adapter_info_debug() {
+        let info = AdapterInfo {
+            name: "Test Adapter".into(),
+            connection_type: ConnectionType::Wifi {
+                address: "192.168.4.1".parse().unwrap(),
+                port: 35000,
+            },
+            firmware_version: Some("1.2.3".into()),
+            identifier: Some("SERIAL-001".into()),
+        };
+        let debug = format!("{info:?}");
+        assert!(debug.contains("Test Adapter"));
+        assert!(debug.contains("192.168.4.1"));
+    }
+
+    #[test]
+    fn connection_type_equality() {
+        let wifi1 = ConnectionType::Wifi {
+            address: "192.168.4.1".parse().unwrap(),
+            port: 35000,
+        };
+        let wifi2 = ConnectionType::Wifi {
+            address: "192.168.4.1".parse().unwrap(),
+            port: 35000,
+        };
+        let wifi_diff = ConnectionType::Wifi {
+            address: "192.168.4.2".parse().unwrap(),
+            port: 35000,
+        };
+        let usb = ConnectionType::Usb {
+            vendor_id: 0x0403,
+            product_id: 0x6001,
+        };
+        assert_eq!(wifi1, wifi2);
+        assert_ne!(wifi1, wifi_diff);
+        assert_ne!(wifi1, usb);
+    }
+
+    #[test]
+    fn connection_type_usb_equality() {
+        let usb1 = ConnectionType::Usb {
+            vendor_id: 0x0403,
+            product_id: 0x6001,
+        };
+        let usb2 = ConnectionType::Usb {
+            vendor_id: 0x0403,
+            product_id: 0x6001,
+        };
+        let usb_diff = ConnectionType::Usb {
+            vendor_id: 0x0403,
+            product_id: 0x6015,
+        };
+        assert_eq!(usb1, usb2);
+        assert_ne!(usb1, usb_diff);
+    }
+
+    #[test]
+    fn adapter_info_clone() {
+        let info = AdapterInfo {
+            name: "Test".into(),
+            connection_type: ConnectionType::Usb {
+                vendor_id: 0x0403,
+                product_id: 0x6001,
+            },
+            firmware_version: None,
+            identifier: None,
+        };
+        let cloned = info.clone();
+        assert_eq!(cloned.name, "Test");
+        assert_eq!(cloned.firmware_version, None);
+    }
+}
