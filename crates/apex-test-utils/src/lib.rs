@@ -68,7 +68,7 @@ impl MockTransport {
                     name: "Mock Adapter".into(),
                     connection_type: ConnectionType::Wifi {
                         address: "192.168.4.1".parse::<IpAddr>().unwrap(),
-                        port: 35000,
+                        port: 6801,
                     },
                     firmware_version: Some("1.0.0-test".into()),
                     identifier: Some("MOCK-001".into()),

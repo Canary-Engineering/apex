@@ -196,7 +196,7 @@ mod tests {
             name: "Test Adapter".into(),
             connection_type: ConnectionType::Wifi {
                 address: "192.168.4.1".parse().unwrap(),
-                port: 35000,
+                port: 6801,
             },
             firmware_version: Some("1.2.3".into()),
             identifier: Some("SERIAL-001".into()),
@@ -210,15 +210,15 @@ mod tests {
     fn connection_type_equality() {
         let wifi1 = ConnectionType::Wifi {
             address: "192.168.4.1".parse().unwrap(),
-            port: 35000,
+            port: 6801,
         };
         let wifi2 = ConnectionType::Wifi {
             address: "192.168.4.1".parse().unwrap(),
-            port: 35000,
+            port: 6801,
         };
         let wifi_diff = ConnectionType::Wifi {
             address: "192.168.4.2".parse().unwrap(),
-            port: 35000,
+            port: 6801,
         };
         let usb = ConnectionType::Usb {
             vendor_id: 0x0403,

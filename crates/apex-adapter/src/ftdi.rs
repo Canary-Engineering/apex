@@ -95,6 +95,17 @@ impl Default for FtdiAdapter {
 
 #[cfg(feature = "serial")]
 impl FtdiAdapter {
+    fn stmin_to_duration(stmin: u8) -> Duration {
+        match stmin {
+            // 0x00..=0x7F: milliseconds
+            0x00..=0x7F => Duration::from_millis(stmin as u64),
+            // 0xF1..=0xF9: 100..900 microseconds
+            0xF1..=0xF9 => Duration::from_micros((stmin as u64 - 0xF0) * 100),
+            // Reserved/unsupported: treat as 0 delay.
+            _ => Duration::from_millis(0),
+        }
+    }
+
     async fn write_can_frame(
         port: &mut tokio::sync::MutexGuard<'_, tokio_serial::SerialStream>,
         can_id: u32,
@@ -117,34 +128,59 @@ impl FtdiAdapter {
         timeout: Duration,
     ) -> Result<[u8; 8], CanaryError> {
         use tokio::io::AsyncReadExt;
-        let mut header = [0u8; 5];
-        tokio::time::timeout(timeout, port.read_exact(&mut header))
-            .await
-            .map_err(|_| CanaryError::Timeout {
-                timeout_ms: timeout.as_millis() as u64,
-            })?
-            .map_err(|e| CanaryError::Internal(format!("serial read header: {e}")))?;
-        let can_id = (header[0] as u32) << 24
-            | (header[1] as u32) << 16
-            | (header[2] as u32) << 8
-            | header[3] as u32;
-        let dlc = header[4];
-        if can_id != expected_id {
-            tracing::warn!(
-                "unexpected CAN ID 0x{:X}, expected 0x{:X}",
-                can_id,
-                expected_id
-            );
+
+        // K+DCAN adapters can produce frames for multiple modules. For safety,
+        // ignore any CAN IDs that are not the expected diagnostic response ID.
+        let start = std::time::Instant::now();
+        loop {
+            let elapsed = start.elapsed();
+            if elapsed >= timeout {
+                return Err(CanaryError::Timeout {
+                    timeout_ms: timeout.as_millis() as u64,
+                });
+            }
+            let remaining = timeout.saturating_sub(elapsed);
+
+            let mut header = [0u8; 5];
+            tokio::time::timeout(remaining, port.read_exact(&mut header))
+                .await
+                .map_err(|_| CanaryError::Timeout {
+                    timeout_ms: timeout.as_millis() as u64,
+                })?
+                .map_err(|e| CanaryError::Internal(format!("serial read header: {e}")))?;
+            let can_id = (header[0] as u32) << 24
+                | (header[1] as u32) << 16
+                | (header[2] as u32) << 8
+                | header[3] as u32;
+            let dlc = header[4];
+
+            let elapsed = start.elapsed();
+            if elapsed >= timeout {
+                return Err(CanaryError::Timeout {
+                    timeout_ms: timeout.as_millis() as u64,
+                });
+            }
+            let remaining = timeout.saturating_sub(elapsed);
+
+            let mut data = [0u8; 8];
+            let n = (dlc as usize).min(8);
+            tokio::time::timeout(remaining, port.read_exact(&mut data[..n]))
+                .await
+                .map_err(|_| CanaryError::Timeout {
+                    timeout_ms: timeout.as_millis() as u64,
+                })?
+                .map_err(|e| CanaryError::Internal(format!("serial read data: {e}")))?;
+
+            if can_id != expected_id {
+                tracing::debug!(
+                    "ignoring CAN ID 0x{:X}, expected 0x{:X}",
+                    can_id,
+                    expected_id
+                );
+                continue;
+            }
+            return Ok(data);
         }
-        let mut data = [0u8; 8];
-        let n = (dlc as usize).min(8);
-        tokio::time::timeout(timeout, port.read_exact(&mut data[..n]))
-            .await
-            .map_err(|_| CanaryError::Timeout {
-                timeout_ms: timeout.as_millis() as u64,
-            })?
-            .map_err(|e| CanaryError::Internal(format!("serial read data: {e}")))?;
-        Ok(data)
     }
 
     async fn send_isotp_pdu(
@@ -163,18 +199,81 @@ impl FtdiAdapter {
             encode_first_frame(pdu).ok_or_else(|| CanaryError::Internal("first frame encode".into()))?;
         Self::write_can_frame(port, CAN_ID_REQUEST, &first).await?;
 
-        let fc = Self::read_can_frame(port, CAN_ID_RESPONSE, timeout).await?;
-        if fc[0] != 0x30 {
-            return Err(CanaryError::Internal("expected flow control".into()));
+        // Read FlowControl (ISO-TP): 0x30 FS BS STmin.
+        let mut bs: u8;
+        let mut stmin: Duration;
+        loop {
+            let fc = Self::read_can_frame(port, CAN_ID_RESPONSE, timeout).await?;
+            if (fc[0] & 0xF0) != 0x30 {
+                return Err(CanaryError::Internal("expected flow control".into()));
+            }
+            let fs = fc[0] & 0x0F;
+            match fs {
+                0x00 => {
+                    // Continue to send
+                    bs = fc[1];
+                    stmin = Self::stmin_to_duration(fc[2]);
+                    break;
+                }
+                0x01 => {
+                    // Wait: keep reading FC frames.
+                    continue;
+                }
+                0x02 => {
+                    return Err(CanaryError::Internal(
+                        "ISO-TP flow control overflow/abort".into(),
+                    ));
+                }
+                _ => {
+                    return Err(CanaryError::Internal(format!(
+                        "unknown ISO-TP flow status 0x{fs:02X}"
+                    )));
+                }
+            }
         }
 
         let mut seq: u8 = 1;
+        let mut sent_in_block: u8 = 0;
         while !rest.is_empty() {
+            // If ECU requested block segmentation, stop and wait for the next FlowControl.
+            if bs != 0 && sent_in_block >= bs {
+                sent_in_block = 0;
+                loop {
+                    let fc = Self::read_can_frame(port, CAN_ID_RESPONSE, timeout).await?;
+                    if (fc[0] & 0xF0) != 0x30 {
+                        return Err(CanaryError::Internal("expected flow control".into()));
+                    }
+                    let fs = fc[0] & 0x0F;
+                    match fs {
+                        0x00 => {
+                            bs = fc[1];
+                            stmin = Self::stmin_to_duration(fc[2]);
+                            break;
+                        }
+                        0x01 => continue,
+                        0x02 => {
+                            return Err(CanaryError::Internal(
+                                "ISO-TP flow control overflow/abort".into(),
+                            ));
+                        }
+                        _ => {
+                            return Err(CanaryError::Internal(format!(
+                                "unknown ISO-TP flow status 0x{fs:02X}"
+                            )));
+                        }
+                    }
+                }
+            }
+
             let chunk = if rest.len() >= 7 { &rest[..7] } else { rest };
             let frame = encode_consecutive_frame(seq, chunk);
             Self::write_can_frame(port, CAN_ID_REQUEST, &frame).await?;
+            sent_in_block = sent_in_block.saturating_add(1);
             rest = if rest.len() > 7 { &rest[7..] } else { &[] };
             seq = (seq % 15) + 1;
+            if !rest.is_empty() && !stmin.is_zero() {
+                tokio::time::sleep(stmin).await;
+            }
         }
 
         Ok(())

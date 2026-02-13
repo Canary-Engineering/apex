@@ -17,6 +17,7 @@ Bootloader-adjacent operations exist, but are not part of the safe flashing surf
   - `WriteType` (map/full/etc)
   - retries (`max_retries`)
   - optional reset
+  - optional readback verification (`verify_after_flash`)
   - optional pre-flash conditions
   - optional unlock-state declaration
   - optional recovery directory
@@ -55,9 +56,12 @@ The flow below is the exact ordering enforced by integration tests using a scrip
      - Data is padded to the ECU transfer size using `0xFF`.
      - Retries are applied per block up to `max_retries`.
    - RequestTransferExit `0x37`.
-7. Reset (optional):
+7. Verify (optional):
+   - If `verify_after_flash == true`, perform RequestUpload `0x35` for the written region and compute a CRC-32 over the readback stream.
+   - Fail with `ChecksumMismatch` if the readback CRC does not match what was written.
+8. Reset (optional):
    - ECUReset `0x11 0x01` (hard reset) if `reset_after_flash` is true.
-8. Completion:
+9. Completion:
    - Emits a final progress event and clears recovery point (if configured).
 
 ## Progress Reporting
@@ -88,4 +92,3 @@ A separate module exists for bootloader-adjacent flows (unlock/re-lock style ops
 - not reachable from `flash_ecu`
 
 This is intentionally isolated to reduce the chance of accidental invocation.
-

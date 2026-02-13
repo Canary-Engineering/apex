@@ -368,6 +368,12 @@ pub mod routines {
 
 /// BMW-specific UDS Data Identifiers (DIDs).
 pub mod dids {
+    /// ECU Spare Part Number.
+    ///
+    /// Often a BMW part number string (e.g. digits).
+    pub const SPARE_PART_NUMBER: u16 = 0xF187;
+    /// ECU Software Number (implementation-specific; often an identifier string).
+    pub const ECU_SW_NUMBER: u16 = 0xF188;
     /// Vehicle Identification Number (VIN) — 17 ASCII chars.
     pub const VIN: u16 = 0xF190;
     /// ECU System Supplier Identifier.

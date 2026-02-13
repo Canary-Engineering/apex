@@ -39,13 +39,53 @@ Implementation notes:
 
 Known limitations are tracked in `LIMITATIONS.md` (BS/STmin handling, etc.).
 
+### ENET / HSFZ (`apex-adapter::enet`)
+
+BMW F/G-series tooling commonly uses an ENET cable (Ethernet-to-OBD). In this mode
+diagnostic PDUs are carried over a TCP socket (commonly port `6801`) using an
+HSFZ-style framing header (length/type/src/dst).
+
+This repo provides `apex_adapter::enet::EnetAdapter` which implements
+`apex_transport::Transport` over TCP.
+
+Notes:
+
+- You must know (or determine) the ECU logical destination address (`dst`) for
+  the module you want to talk to. The adapter defaults to `dst=0x10` as a
+  placeholder; set it explicitly via `with_logical_addrs(...)`.
+- NRC `0x78` (response pending) handling is implemented at the adapter boundary,
+  similar to the FTDI transport.
+
+To help determine `dst`, a small read-only scanner example exists:
+
+```bash
+cargo run -p apex-adapter --example enet_scan -- 169.254.1.1 6801 0xF4
+APEX_ENET_SCAN_ALL=1 cargo run -p apex-adapter --example enet_scan -- 169.254.1.1
+```
+
 ### WiFi (`apex-adapter::wifi`)
 
-Currently scaffold-only:
+Implements **HSFZ over TCP** (same framing as `apex-adapter::enet`, but with a WiFi
+link). Default target is `192.168.4.1:6801`.
 
-- `connect()` / `send_receive()` / `send()` return a "not implemented" error.
+Notes:
 
-The intention is to implement the actual adapter protocol after reverse engineering, or to keep the on-wire implementation in the app and provide an FFI `Transport`.
+- You must know (or determine) the ECU logical destination address (`dst`) for
+  the module you want to talk to. The adapter defaults to `dst=0x10` as a
+  placeholder; set it explicitly via `with_logical_addrs(...)`.
+- NRC `0x78` (response pending) handling is implemented at the adapter boundary,
+  similar to the FTDI and ENET transports.
+
+If you're connected to a WiFi adapter AP and want to quickly determine what it exposes (ENET/HSFZ vs DoIP vs "something else"), a small port probe example exists:
+
+```bash
+cargo run -p apex-adapter --example mhd_wifi_probe -- 192.168.4.1
+```
+
+Notes:
+
+- If `tcp/6801` is open, try `enet_scan` against that same IP/port (many WiFi adapters expose ENET/HSFZ).
+- If `tcp/13400` is open, you likely need DoIP (not implemented yet in this repo).
 
 ## ISO-TP Helpers (`apex-adapter::isotp`)
 
@@ -56,4 +96,3 @@ The `isotp` module contains:
 - response frame parsing
 
 Unit tests validate frame-level formatting and round-trips.
-

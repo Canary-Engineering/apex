@@ -119,6 +119,7 @@ pub async fn restore_stock<T: Transport>(
         options: vec![],
         write_type: apex_tune_format::WriteType::StockMap,
         reset_after_flash: true,
+        verify_after_flash: false,
         max_retries: 3,
         force_sw_version: None,
         preflash_conditions: None,

@@ -204,6 +204,41 @@ pub fn crc32(data: &[u8]) -> u32 {
     crc ^ 0xFFFF_FFFF
 }
 
+/// Streaming CRC-32 (IEEE 802.3) calculator.
+///
+/// Equivalent to [`crc32`] but allows incrementally hashing data as it arrives
+/// (useful for upload/readback verification without buffering the whole region).
+#[derive(Debug, Clone)]
+pub struct Crc32 {
+    crc: u32,
+}
+
+impl Crc32 {
+    /// Create a new CRC-32 calculator.
+    pub fn new() -> Self {
+        Self { crc: 0xFFFF_FFFF }
+    }
+
+    /// Update CRC with the given bytes.
+    pub fn update(&mut self, data: &[u8]) {
+        for &b in data {
+            let index = ((self.crc ^ b as u32) & 0xFF) as usize;
+            self.crc = (self.crc >> 8) ^ CRC32_TABLE[index];
+        }
+    }
+
+    /// Finalize and return the CRC-32 value.
+    pub fn finalize(self) -> u32 {
+        self.crc ^ 0xFFFF_FFFF
+    }
+}
+
+impl Default for Crc32 {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Format detection
 // ---------------------------------------------------------------------------
@@ -702,6 +737,17 @@ mod tests {
         assert_eq!(parsed.calibration_data, cal);
         assert_eq!(parsed.format, TuneFormat::Apex);
         assert_eq!(parsed.crc32, crc32(&cal));
+    }
+
+    #[test]
+    fn crc32_streaming_matches_one_shot() {
+        let data: Vec<u8> = (0..=255u8).collect();
+        let expected = crc32(&data);
+        let mut h = Crc32::new();
+        h.update(&data[..10]);
+        h.update(&data[10..200]);
+        h.update(&data[200..]);
+        assert_eq!(h.finalize(), expected);
     }
 
     #[test]

@@ -10,19 +10,21 @@ This file tracks what is intentionally stubbed or not implemented yet.
 ## Adapter Support
 
 - `apex-adapter::ftdi` is implemented only behind feature `serial`.
-- `apex-adapter::wifi` is scaffold-only (no real protocol implementation).
-- `ConnectionType::Enet` and `ConnectionType::LegacyWifi` exist as modeled connection types, but there are no adapter implementations for them yet.
+- `apex-adapter::enet` is implemented (HSFZ over TCP).
+- `apex-adapter::wifi` is implemented for the common MHD-style WiFi adapter class (HSFZ over TCP to `192.168.4.1:6801`).
+- `ConnectionType::LegacyWifi` exists as a modeled connection type, but there is no adapter implementation for it yet.
 
 ## ISO-TP Robustness
 
 Current FTDI/K+DCAN ISO-TP behavior is sufficient for deterministic mock tests and basic requests but is not a full production-grade stack yet:
 
-- TX does not currently honor block size (BS) / separation time (STmin) beyond waiting for the initial FlowControl.
-- NRC `0x78` (response pending) handling is implemented in the FTDI adapter transport only, not in the generic UDS layer for all transports.
+- TX honors FlowControl block size (BS) and separation time (STmin), but the ISO-TP stack is still minimal and has not been validated across a wide range of adapters/ECUs.
+- NRC `0x78` (response pending) handling is implemented in the FTDI, ENET, and WiFi adapter transports, but not in the generic UDS layer for all transports.
 
 ## Flash Feature Gaps
 
-- No pre-read/verify pass during flashing (no "second pass" validation step).
+- Optional post-flash readback CRC verification exists (`FlashConfig.verify_after_flash`). ECU-side integrity routine parity is not implemented.
+- No partial resume logic exists if verification fails (or if the flash is interrupted).
 - Flash recovery does not implement resume-from-last-written-block.
 - Option patch pipeline exists, but all options are stubbed as `OptionPatchNotImplemented` (ROM patch DB not integrated).
 - ROM database is not implemented (VIN offsets, patch addresses, routine IDs are placeholders).
@@ -33,4 +35,3 @@ Current FTDI/K+DCAN ISO-TP behavior is sufficient for deterministic mock tests a
 - Unlock requirements are modeled and enforced as caller-provided state.
 - Automatic ECU unlock detection is not implemented.
 - Bootloader-adjacent flows are isolated behind feature gates and runtime acknowledgement.
-

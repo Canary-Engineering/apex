@@ -26,6 +26,7 @@
 pub mod coding;
 pub mod data;
 pub mod dtc;
+pub mod identify;
 pub mod keys;
 pub mod routine;
 pub mod security_access;

@@ -70,6 +70,22 @@ APEX_HIL_EXPECT_VIN=WBAxxxxxxxxxxxxxx \
 cargo test -p apex-adapter --features serial -- --ignored
 ```
 
+### ENET / HSFZ (TCP)
+
+Ignored smoke tests also exist for ENET/HSFZ (read-only):
+
+```bash
+APEX_HIL_ENET_ADDR=169.254.1.1 \
+APEX_HIL_ENET_DST=0x10 \
+APEX_HIL_ENGINE_FAMILY=B58 \
+cargo test -p apex-adapter -- --ignored
+```
+
+Optional overrides:
+
+- `APEX_HIL_ENET_PORT` (default: `6801`)
+- `APEX_HIL_ENET_SRC` (default: `0xF4`)
+
 ## Test Types
 
 - Unit tests: live next to the code (`#[cfg(test)] mod tests`) and validate small building blocks.

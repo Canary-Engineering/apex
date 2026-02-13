@@ -28,6 +28,7 @@ pub mod error;
 pub mod multimap;
 pub mod preflash;
 pub mod progress;
+pub mod rom_db;
 pub mod unlock;
 
 pub use adaptation::{AdaptationResetConfig, AdaptationResetResult, AdaptationType};
@@ -44,4 +45,5 @@ pub use preflash::{
     PreFlashConditionId, MIN_BATTERY_VOLTAGE, RECOMMENDED_BATTERY_VOLTAGE,
 };
 pub use progress::{ProgressCallback, ProgressEvent, ProgressPhase};
+pub use rom_db::{lookup as rom_lookup, RomDefinition, RomKey};
 pub use unlock::{unlock_requirement, UnlockMethod, UnlockRequirement, UnlockType};

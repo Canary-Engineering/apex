@@ -22,7 +22,7 @@
 | **apex-common** | Shared types: `EcuType`, `EngineFamily`, `EcuMemoryMap`, ECU status codes, unlock requirements/state modeling, pre-flash conditions, adaptation types, errors, progress reporting |
 | **apex-transport** | `Transport` trait: connect, send/receive raw frames; the adapter boundary (K+DCAN USB, WiFi; other connection types modeled but not implemented yet) |
 | **apex-uds** | UDS (ISO 14229): session control, security access (seed/key), data/transfer/DTC, ECU coding, map switching, ECU reset, tester present |
-| **apex-adapter** | Concrete transports: K+DCAN over FTDI (`serial` feature), WiFi stub |
+| **apex-adapter** | Concrete transports: K+DCAN over FTDI (`serial` feature), ENET/HSFZ (TCP), WiFi/HSFZ (TCP) |
 | **apex-flash** | Full flash flow: erase → download → transfer → verify; plus bootloader ops, flash recovery, stock file generation |
 | **apex-backup** | ECU backup (request upload + read) and restore (calls flash) |
 | **apex-metrics** | Live monitoring (DIDs), data logging sessions, channel/preset import, DTC read/clear, adaptation reset, CSV and `.canarylog` export |
