@@ -18,6 +18,7 @@ Bootloader-adjacent operations exist, but are not part of the safe flashing surf
   - retries (`max_retries`)
   - optional reset
   - optional readback verification (`verify_after_flash`)
+  - ROM DB gate override (`allow_unknown_rom`)
   - optional pre-flash conditions
   - optional unlock-state declaration
   - optional recovery directory
@@ -28,7 +29,10 @@ The flow below is the exact ordering enforced by integration tests using a scrip
 
 1. Pre-flight:
    - Reject if `backup_verified == false`.
-   - Determine `EcuType` and memory map from `ecu_id.engine_family`.
+   - Determine `EcuType` and memory map:
+     - Prefer ROM DB lookup (`apex_common::rom_lookup(ecu_id)`) for exact HW/SW match.
+     - Otherwise fall back to engine-family defaults.
+     - For MG1/MD1: reject unknown ROMs unless `allow_unknown_rom == true`.
    - Compute a write plan from the selected `WriteType`.
    - Reject if:
      - tune size != expected write size
@@ -51,9 +55,11 @@ The flow below is the exact ordering enforced by integration tests using a scrip
    - RequestDownload `0x34` with:
      - `DataFormatIdentifier = 0x00` (raw)
      - `AddressAndLengthFormatIdentifier = 0x44` (4-byte addr + 4-byte len)
+   - Parse the positive response (`0x74`) to obtain `maxNumberOfBlockLength` and clamp the TransferData payload size to:
+     - `min(map.transfer_size, ecu_max_payload)`
    - For each block:
      - TransferData `0x36` with a 1-based block counter, wrapping every 255 blocks.
-     - Data is padded to the ECU transfer size using `0xFF`.
+     - Blocks are sent without padding; the final block may be smaller than the negotiated maximum.
      - Retries are applied per block up to `max_retries`.
    - RequestTransferExit `0x37`.
 7. Verify (optional):

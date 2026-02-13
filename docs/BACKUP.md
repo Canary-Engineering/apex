@@ -6,12 +6,17 @@ This file documents the calibration-area backup flow and restore-to-stock behavi
 
 `create_backup(uds, ecu_id, progress)` reads the calibration sector determined by the ECU memory map:
 
-1. Determine `EcuType` and memory map from `ecu_id.engine_family`.
+1. Determine `EcuType` and memory map:
+   - Prefer ROM DB lookup (`apex_common::rom_lookup(ecu_id)`) for exact HW/SW match.
+   - Otherwise fall back to engine-family defaults.
+   - For MG1/MD1: reject unknown ROMs (backup is refused).
 2. Select the calibration sector:
    - `map.calibration_sector()`
 3. RequestUpload (0x35):
    - `DataFormatIdentifier = 0x00` (raw)
    - `AddressAndLengthFormatIdentifier = 0x44` (4-byte addr + 4-byte len)
+   - Parse the positive response (`0x75`) to obtain `maxNumberOfBlockLength` and clamp the TransferData payload size to:
+     - `min(map.transfer_size, ecu_max_payload)`
 4. Read blocks via TransferData (0x36):
    - uses 1-based block counters, wrapping every 255 blocks
    - `UdsClient::transfer_data_read()` returns only the data payload
@@ -39,4 +44,3 @@ Stock file generation lives in `apex-flash` (not `apex-backup`):
 
 - `apex_flash::stock::generate_stock_bin(...)`
 - `apex_flash::stock::generate_stock_apex(...)`
-
