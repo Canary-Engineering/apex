@@ -1,5 +1,12 @@
 # Canary Apex
 
+![Status: UNTESTED](https://img.shields.io/badge/status-UNTESTED-red)
+
+> [!WARNING]
+> **Untested on real vehicles/ECUs.**
+> This project has not been validated end-to-end on a real DME/TCU or adapter hardware. It may misbehave in ways that can **brick an ECU**, immobilize a vehicle, or cause mechanical damage.
+> Use the mock test suite only until you have dedicated hardware-in-the-loop validation, stable power supply, and a recovery plan.
+
 **Canary Apex** is an open-source **vehicle ECU toolkit** for BMW engines: flash, backup, monitor, and validate tunes.
 
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
