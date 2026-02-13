@@ -10,6 +10,7 @@
 //! - We want the same behavior: refuse unknown combinations by default for
 //!   high-risk operations (flashing), while still allowing explicit overrides.
 
+use crate::ecu_type::{MD1_MEMORY_MAP, MG1_MEMORY_MAP};
 use crate::{EcuId, EcuMemoryMap, EcuType, EngineFamily};
 
 /// Key used to identify a ROM/ECU variant.
@@ -45,7 +46,58 @@ pub struct RomDefinition {
 // Keep this as a plain slice for easy auditing in diffs.
 //
 // Populate entries as you observe real ECUs (read via UDS DIDs).
-static ROMS: &[RomDefinition] = &[];
+static ROMS: &[RomDefinition] = &[
+    // ---------------------------------------------------------------------
+    // Test-only ROMs used by workspace mocks.
+    //
+    // These entries are intentionally keyed to the mock SW version
+    // ("1.0.0-test") so they do not match real vehicles.
+    // ---------------------------------------------------------------------
+    RomDefinition {
+        key: RomKey {
+            engine_family: EngineFamily::B58,
+            hw_part_number: "8631711",
+            sw_version: "1.0.0-test",
+        },
+        ecu_type: EcuType::Mg1,
+        memory_map: MG1_MEMORY_MAP,
+        vin_offset: None,
+        notes: "TEST ONLY (mock ECU IDs)",
+    },
+    RomDefinition {
+        key: RomKey {
+            engine_family: EngineFamily::B48Gen2,
+            hw_part_number: "8631711",
+            sw_version: "1.0.0-test",
+        },
+        ecu_type: EcuType::Mg1,
+        memory_map: MG1_MEMORY_MAP,
+        vin_offset: None,
+        notes: "TEST ONLY (mock ECU IDs)",
+    },
+    RomDefinition {
+        key: RomKey {
+            engine_family: EngineFamily::S63,
+            hw_part_number: "8631711",
+            sw_version: "1.0.0-test",
+        },
+        ecu_type: EcuType::Mg1,
+        memory_map: MG1_MEMORY_MAP,
+        vin_offset: None,
+        notes: "TEST ONLY (mock ECU IDs)",
+    },
+    RomDefinition {
+        key: RomKey {
+            engine_family: EngineFamily::S58,
+            hw_part_number: "8631711",
+            sw_version: "1.0.0-test",
+        },
+        ecu_type: EcuType::Md1,
+        memory_map: MD1_MEMORY_MAP,
+        vin_offset: None,
+        notes: "TEST ONLY (mock ECU IDs)",
+    },
+];
 
 /// Lookup a ROM definition by ECU ID (engine family + HW + SW).
 pub fn lookup(ecu_id: &EcuId) -> Option<&'static RomDefinition> {
@@ -71,15 +123,14 @@ mod tests {
     use crate::{Platform};
 
     #[test]
-    fn empty_db_returns_none() {
+    fn unknown_rom_returns_none() {
         let ecu_id = EcuId {
             engine_family: EngineFamily::B58,
             platform: Platform::GSeries,
-            hw_part_number: "8631711".into(),
-            sw_version: "1.0.0-test".into(),
+            hw_part_number: "UNKNOWN_HW".into(),
+            sw_version: "UNKNOWN_SW".into(),
             raw_ident: vec![],
         };
         assert!(lookup(&ecu_id).is_none());
     }
 }
-

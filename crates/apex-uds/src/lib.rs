@@ -180,7 +180,7 @@ impl<T: Transport> UdsClient<T> {
         address: u32,
         size: u32,
         data_format: u8,
-    ) -> Result<(), CanaryError> {
+    ) -> Result<usize, CanaryError> {
         // UDS RequestDownload format (ISO 14229-1):
         // [0x34] [DataFormatIdentifier] [AddressAndLengthFormatIdentifier] [address...] [size...]
         //
@@ -199,12 +199,19 @@ impl<T: Transport> UdsClient<T> {
             (size >> 8) as u8,
             size as u8,
         ];
-        self.send_request(&req).await?;
-        Ok(())
+        let resp = self.send_request(&req).await?;
+        let max_block_len = parse_transfer_max_block_len(&resp, 0x74)?;
+        // maxNumberOfBlockLength applies to TransferData; account for SID + block counter.
+        if max_block_len <= 2 {
+            return Err(CanaryError::Internal(format!(
+                "ECU reported too-small maxNumberOfBlockLength: {max_block_len}"
+            )));
+        }
+        Ok(max_block_len.saturating_sub(2))
     }
 
     /// Request upload (read): prepare ECU to send data from address.
-    pub async fn request_upload(&self, address: u32, size: u32) -> Result<(), CanaryError> {
+    pub async fn request_upload(&self, address: u32, size: u32) -> Result<usize, CanaryError> {
         // UDS RequestUpload format mirrors RequestDownload:
         // [0x35] [DataFormatIdentifier] [AddressAndLengthFormatIdentifier] [address...] [size...]
         // For our use-cases, data format is always 0x00 (raw/uncompressed).
@@ -221,8 +228,14 @@ impl<T: Transport> UdsClient<T> {
             (size >> 8) as u8,
             size as u8,
         ];
-        self.send_request(&req).await?;
-        Ok(())
+        let resp = self.send_request(&req).await?;
+        let max_block_len = parse_transfer_max_block_len(&resp, 0x75)?;
+        if max_block_len <= 2 {
+            return Err(CanaryError::Internal(format!(
+                "ECU reported too-small maxNumberOfBlockLength: {max_block_len}"
+            )));
+        }
+        Ok(max_block_len.saturating_sub(2))
     }
 
     /// Transfer one block of data (write). Block counter is 1-based.
@@ -437,6 +450,47 @@ impl<T: Transport> UdsClient<T> {
     pub fn transport_mut(&mut self) -> &mut T {
         &mut self.transport
     }
+}
+
+fn parse_transfer_max_block_len(resp: &[u8], expected_positive_sid: u8) -> Result<usize, CanaryError> {
+    // ISO 14229-1 positive response:
+    // - RequestDownload: 0x74 [LengthFormatIdentifier] [maxNumberOfBlockLength...]
+    // - RequestUpload:   0x75 [LengthFormatIdentifier] [maxNumberOfBlockLength...]
+    //
+    // LengthFormatIdentifier typically encodes the byte length of maxNumberOfBlockLength
+    // in its high nibble (e.g. 0x20 => 2 bytes, then 0x0F 0x02).
+    if resp.len() < 3 {
+        return Err(CanaryError::Internal(
+            "transfer response too short to contain max block length".into(),
+        ));
+    }
+    if resp[0] != expected_positive_sid {
+        return Err(CanaryError::Internal(format!(
+            "unexpected transfer response SID: expected 0x{expected_positive_sid:02X}, got 0x{:02X}",
+            resp[0]
+        )));
+    }
+    let lfi = resp[1];
+    let len_hi = (lfi >> 4) as usize;
+    let len_lo = (lfi & 0x0F) as usize;
+    let len_bytes = if len_hi != 0 { len_hi } else { len_lo };
+    if len_bytes == 0 {
+        return Err(CanaryError::Internal(format!(
+            "invalid LengthFormatIdentifier 0x{lfi:02X} (len=0)"
+        )));
+    }
+    if resp.len() < 2 + len_bytes {
+        return Err(CanaryError::Internal(format!(
+            "transfer response truncated: need {} bytes, got {}",
+            2 + len_bytes,
+            resp.len()
+        )));
+    }
+    let mut out: usize = 0;
+    for &b in &resp[2..2 + len_bytes] {
+        out = (out << 8) | (b as usize);
+    }
+    Ok(out)
 }
 
 /// Translate a UDS Negative Response Code (NRC) into a human-readable description.
@@ -678,17 +732,19 @@ mod tests {
     async fn request_download_and_transfer() {
         let mock = MockTransport::new();
         // RequestDownload positive
-        mock.push_ok(&[0x74, 0x20, 0x04, 0x00]);
+        // 0x0402 maxNumberOfBlockLength => 0x0400 payload (SID+counter are 2 bytes).
+        mock.push_ok(&[0x74, 0x20, 0x04, 0x02]);
         // TransferData positive
         mock.push_ok(&[0x76, 0x01]);
         // TransferExit positive
         mock.push_ok(&[0x77]);
 
         let client = UdsClient::new(mock.clone());
-        client
+        let max_payload = client
             .request_download(0x810000, 0x30000, 0x00)
             .await
             .unwrap();
+        assert_eq!(max_payload, 1024);
         client.transfer_data_write(1, &[0xAA; 1024]).await.unwrap();
         client.request_transfer_exit().await.unwrap();
 
@@ -710,13 +766,14 @@ mod tests {
     #[tokio::test]
     async fn request_upload_and_read() {
         let mock = MockTransport::new();
-        mock.push_ok(&[0x75, 0x20, 0x04, 0x00]);
+        mock.push_ok(&[0x75, 0x20, 0x04, 0x02]);
         // Transfer data read response: counter + data
         mock.push_ok(&[0x76, 0x01, 0xDE, 0xAD]);
         mock.push_ok(&[0x77]);
 
         let client = UdsClient::new(mock.clone());
-        client.request_upload(0x810000, 0x30000).await.unwrap();
+        let max_payload = client.request_upload(0x810000, 0x30000).await.unwrap();
+        assert_eq!(max_payload, 1024);
         let data = client.transfer_data_read(1).await.unwrap();
         assert_eq!(data[0], 0xDE);
         assert_eq!(data[1], 0xAD);

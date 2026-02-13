@@ -16,11 +16,12 @@ async fn read_bootloader_happy_path() {
     let mock = MockTransport::new();
 
     // RequestUpload positive response.
+    let max_block_len = transfer_size + 2; // SID + block counter
     mock.push_ok(&[
         0x75,
         0x20,
-        (transfer_size >> 8) as u8,
-        transfer_size as u8,
+        (max_block_len >> 8) as u8,
+        max_block_len as u8,
     ]);
 
     // TransferData read blocks: [0x76, ctr, data...]
@@ -75,7 +76,13 @@ async fn validate_bootloader_returns_crc32_of_read_data() {
     let total_blocks = (bl.size as usize).div_ceil(transfer_size);
 
     let mock = MockTransport::new();
-    mock.push_ok(&[0x75, 0x20, (transfer_size >> 8) as u8, transfer_size as u8]);
+    let max_block_len = transfer_size + 2; // SID + block counter
+    mock.push_ok(&[
+        0x75,
+        0x20,
+        (max_block_len >> 8) as u8,
+        max_block_len as u8,
+    ]);
     for i in 0..total_blocks {
         let block_counter = ((i % 255) + 1) as u8;
         let mut resp = vec![0x76, block_counter];
@@ -124,7 +131,13 @@ mod write_tests {
         // Erase routine ok.
         mock.push_ok(&[0x71, 0x01, 0xFF, 0x02]);
         // RequestDownload ok.
-        mock.push_ok(&[0x74, 0x20, (transfer_size >> 8) as u8, transfer_size as u8]);
+        let max_block_len = transfer_size + 2; // SID + block counter
+        mock.push_ok(&[
+            0x74,
+            0x20,
+            (max_block_len >> 8) as u8,
+            max_block_len as u8,
+        ]);
         // TransferData blocks ok.
         for _ in 0..total_blocks {
             mock.push_ok(&[0x76, 0x01]);
@@ -149,4 +162,3 @@ mod write_tests {
         assert_eq!(first_transfer.len(), 2 + transfer_size);
     }
 }
-

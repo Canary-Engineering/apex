@@ -91,9 +91,15 @@ pub async fn read_bootloader<T: Transport>(
         });
     }
 
-    uds.request_upload(bl.start, bl.size).await?;
+    let ecu_max_payload = uds.request_upload(bl.start, bl.size).await?;
 
-    let transfer_size = map.transfer_size as usize;
+    // Clamp to our map's known-safe transfer size.
+    let transfer_size = (map.transfer_size as usize).min(ecu_max_payload);
+    if transfer_size == 0 {
+        return Err(CanaryError::Internal(
+            "negotiated transfer size is 0".into(),
+        ));
+    }
     let total_blocks = (bl.size as usize).div_ceil(transfer_size);
     let mut data = Vec::with_capacity(bl.size as usize);
     let mut remaining = bl.size as usize;
@@ -190,9 +196,14 @@ pub async fn write_bootloader<T: Transport>(
     .await?;
 
     // Request download to bootloader area
-    uds.request_download(bl.start, bl.size, 0x00).await?;
+    let ecu_max_payload = uds.request_download(bl.start, bl.size, 0x00).await?;
 
-    let transfer_size = map.transfer_size as usize;
+    let transfer_size = (map.transfer_size as usize).min(ecu_max_payload);
+    if transfer_size == 0 {
+        return Err(CanaryError::Internal(
+            "negotiated transfer size is 0".into(),
+        ));
+    }
     let total_blocks = bootloader_data.len().div_ceil(transfer_size);
 
     for (i, chunk) in bootloader_data.chunks(transfer_size).enumerate() {
@@ -209,11 +220,7 @@ pub async fn write_bootloader<T: Transport>(
             });
         }
         let block_counter = ((i % 255) + 1) as u8;
-        let mut block = chunk.to_vec();
-        while block.len() < transfer_size {
-            block.push(0xFF);
-        }
-        uds.transfer_data_write(block_counter, &block).await?;
+        uds.transfer_data_write(block_counter, chunk).await?;
     }
 
     uds.request_transfer_exit().await?;

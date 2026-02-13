@@ -44,7 +44,16 @@ pub async fn create_backup<T: Transport>(
     progress: Option<&dyn ProgressCallback>,
 ) -> Result<EcuBackup, CanaryError> {
     let ecu_type = EcuType::from_engine_family(ecu_id.engine_family);
-    let map = ecu_type.memory_map();
+    let mut map = ecu_type.memory_map();
+    if let Some(rom) = apex_common::rom_lookup(ecu_id) {
+        map = rom.memory_map;
+    } else if matches!(ecu_type, EcuType::Mg1 | EcuType::Md1) {
+        return Err(CanaryError::UnknownRom {
+            ecu_type: ecu_type.to_string(),
+            hw_part_number: ecu_id.hw_part_number.clone(),
+            sw_version: ecu_id.sw_version.clone(),
+        });
+    }
     let cal = map
         .calibration_sector()
         .ok_or_else(|| CanaryError::Internal("no calibration sector".into()))?;
@@ -58,9 +67,15 @@ pub async fn create_backup<T: Transport>(
         });
     }
 
-    uds.request_upload(cal.start, cal.size).await?;
+    let ecu_max_payload = uds.request_upload(cal.start, cal.size).await?;
 
-    let transfer_size = map.transfer_size as usize;
+    // Clamp to our map's known-safe transfer size.
+    let transfer_size = (map.transfer_size as usize).min(ecu_max_payload);
+    if transfer_size == 0 {
+        return Err(CanaryError::Internal(
+            "negotiated transfer size is 0".into(),
+        ));
+    }
     let total_blocks = (cal.size as usize).div_ceil(transfer_size);
     let mut data = Vec::with_capacity(cal.size as usize);
     let mut remaining = cal.size as usize;
@@ -122,6 +137,7 @@ pub async fn restore_stock<T: Transport>(
         verify_after_flash: false,
         max_retries: 3,
         force_sw_version: None,
+        allow_unknown_rom: false,
         preflash_conditions: None,
         unlock_type,
         recovery_base_dir: None,

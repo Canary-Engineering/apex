@@ -68,6 +68,13 @@ pub struct FlashConfig {
     /// Force a specific DME software version (use only if instructed).
     /// When `Some`, the flash process will skip SW version validation.
     pub force_sw_version: Option<String>,
+    /// Allow flashing even when the ECU HW/SW combination is not present in the ROM DB.
+    ///
+    /// If `false` (recommended), MG1/MD1 flashes will be refused unless the caller has
+    /// added a whitelist entry to `apex-common` ROM DB for the exact ECU identifiers.
+    ///
+    /// If `true`, the flasher will fall back to engine-family defaults (higher risk).
+    pub allow_unknown_rom: bool,
     /// Optional pre-flash condition list (PPC_01..PPC_0C equivalent).
     /// If provided, all must pass before flashing.
     pub preflash_conditions: Option<Vec<PreFlashCondition>>,
@@ -270,8 +277,18 @@ pub async fn flash_ecu<T: Transport>(
     let start = Instant::now();
     let mut warnings = Vec::new();
 
-    let ecu_type = EcuType::from_engine_family(config.ecu_id.engine_family);
-    let map = ecu_type.memory_map();
+    let mut ecu_type = EcuType::from_engine_family(config.ecu_id.engine_family);
+    let mut map = ecu_type.memory_map();
+    if let Some(rom) = apex_common::rom_lookup(&config.ecu_id) {
+        ecu_type = rom.ecu_type;
+        map = rom.memory_map;
+    } else if matches!(ecu_type, EcuType::Mg1 | EcuType::Md1) && !config.allow_unknown_rom {
+        return Err(CanaryError::UnknownRom {
+            ecu_type: ecu_type.to_string(),
+            hw_part_number: config.ecu_id.hw_part_number.clone(),
+            sw_version: config.ecu_id.sw_version.clone(),
+        });
+    }
     let plan = write_plan_for(&map, config.write_type)?;
     validate_write_plan_safety(&map, &plan)?;
 
@@ -448,10 +465,17 @@ pub async fn flash_ecu<T: Transport>(
         0,
         "Flashing the ECU.",
     );
-    uds.request_download(plan.start, plan.size, 0x00).await?;
+    let ecu_max_payload = uds.request_download(plan.start, plan.size, 0x00).await?;
 
     // -- Phase 6: Transfer data blocks (with retry) --
-    let transfer_size = map.transfer_size as usize;
+    // Use the ECU-provided max payload size (from 0x74 response) as the hard ceiling,
+    // and clamp to our ECU map's known-safe transfer size.
+    let transfer_size = (map.transfer_size as usize).min(ecu_max_payload);
+    if transfer_size == 0 {
+        return Err(CanaryError::Internal(
+            "negotiated transfer size is 0".into(),
+        ));
+    }
     let data = &tune_data[..];
     let total_blocks = data.len().div_ceil(transfer_size);
     update_recovery_point(
@@ -473,15 +497,11 @@ pub async fn flash_ecu<T: Transport>(
         );
 
         let block_counter = ((i % 255) + 1) as u8;
-        let mut block = chunk.to_vec();
-        while block.len() < transfer_size {
-            block.push(0xFF);
-        }
 
         let mut attempts = 0u8;
         let max = config.max_retries.max(1);
         loop {
-            match uds.transfer_data_write(block_counter, &block).await {
+            match uds.transfer_data_write(block_counter, chunk).await {
                 Ok(()) => break,
                 Err(e) if attempts + 1 < max => {
                     attempts += 1;
@@ -535,9 +555,11 @@ pub async fn flash_ecu<T: Transport>(
             "Verifying written data (readback)...",
         );
 
-        uds.request_upload(plan.start, plan.size).await?;
+        let ecu_max_payload = uds.request_upload(plan.start, plan.size).await?;
 
-        let total_verify_blocks = (plan.size as usize).div_ceil(transfer_size);
+        // For progress estimation, use the ECU-provided max upload payload length as a hint.
+        // The ECU may send smaller blocks, so the loop also breaks on `remaining == 0`.
+        let total_verify_blocks = (plan.size as usize).div_ceil(ecu_max_payload.max(1));
         let mut remaining = plan.size as usize;
         let mut hasher = apex_tune_format::Crc32::new();
 
@@ -702,6 +724,7 @@ mod tests {
 	            verify_after_flash: false,
 	            max_retries: 1,
 	            force_sw_version: None,
+                allow_unknown_rom: false,
 	            preflash_conditions: None,
 	            unlock_type: None,
 	            recovery_base_dir: None,
@@ -726,6 +749,7 @@ mod tests {
 	            verify_after_flash: false,
 	            max_retries: 1,
 	            force_sw_version: None,
+                allow_unknown_rom: false,
 	            preflash_conditions: None,
 	            unlock_type: None,
 	            recovery_base_dir: None,
@@ -753,6 +777,7 @@ mod tests {
 	            verify_after_flash: false,
 	            max_retries: 1,
 	            force_sw_version: None,
+                allow_unknown_rom: false,
 	            preflash_conditions: None,
 	            unlock_type: None,
 	            recovery_base_dir: None,
@@ -784,6 +809,7 @@ mod tests {
 	            verify_after_flash: false,
 	            max_retries: 1,
 	            force_sw_version: None,
+                allow_unknown_rom: false,
 	            preflash_conditions: None,
 	            unlock_type: Some(UnlockType::Bench),
 	            recovery_base_dir: None,
@@ -831,6 +857,7 @@ mod tests {
 	            verify_after_flash: false,
 	            max_retries: 1,
 	            force_sw_version: None,
+                allow_unknown_rom: false,
 	            preflash_conditions: None,
 	            unlock_type: None,
 	            recovery_base_dir: None,
@@ -857,6 +884,7 @@ mod tests {
 	            verify_after_flash: false,
 	            max_retries: 1,
 	            force_sw_version: None,
+                allow_unknown_rom: false,
 	            preflash_conditions: None,
 	            unlock_type: None,
 	            recovery_base_dir: None,
@@ -883,6 +911,7 @@ mod tests {
 	            verify_after_flash: false,
 	            max_retries: 1,
 	            force_sw_version: None,
+                allow_unknown_rom: false,
 	            preflash_conditions: None,
 	            unlock_type: Some(UnlockType::Bench),
 	            recovery_base_dir: None,
@@ -909,6 +938,7 @@ mod tests {
 	            verify_after_flash: false,
 	            max_retries: 1,
 	            force_sw_version: None,
+                allow_unknown_rom: false,
 	            preflash_conditions: None,
 	            unlock_type: Some(UnlockType::Bench),
 	            recovery_base_dir: None,
@@ -941,6 +971,7 @@ mod tests {
 	            verify_after_flash: false,
 	            max_retries: 1,
 	            force_sw_version: None,
+                allow_unknown_rom: false,
 	            preflash_conditions: None,
 	            unlock_type: Some(UnlockType::Bench),
 	            recovery_base_dir: None,

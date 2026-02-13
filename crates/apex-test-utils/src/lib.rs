@@ -251,7 +251,13 @@ pub fn script_successful_flash_for_write(
     // Erase memory routine response (RoutineControl positive)
     mock.push_ok(&[0x71, 0x01, 0xFF, 0x00]);
     // RequestDownload positive response (0x74 + length format)
-    mock.push_ok(&[0x74, 0x20, (transfer_size >> 8) as u8, transfer_size as u8]);
+    let max_block_len = transfer_size + 2; // SID + block counter
+    mock.push_ok(&[
+        0x74,
+        0x20,
+        (max_block_len >> 8) as u8,
+        max_block_len as u8,
+    ]);
     // TransferData blocks
     for _ in 0..total_blocks {
         mock.push_ok(&[0x76, 0x01]);
@@ -351,7 +357,13 @@ pub fn script_successful_backup(mock: &MockTransport, engine_family: EngineFamil
     let total_blocks = (cal.size as usize).div_ceil(transfer_size);
 
     // RequestUpload positive response
-    mock.push_ok(&[0x75, 0x20, (transfer_size >> 8) as u8, transfer_size as u8]);
+    let max_block_len = transfer_size + 2; // SID + block counter
+    mock.push_ok(&[
+        0x75,
+        0x20,
+        (max_block_len >> 8) as u8,
+        max_block_len as u8,
+    ]);
     // TransferData blocks (read) — each returns block counter + data
     for _ in 0..total_blocks {
         let mut resp = vec![0x76, 0x01];

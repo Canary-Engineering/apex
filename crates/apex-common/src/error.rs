@@ -73,6 +73,18 @@ pub enum CanaryError {
     #[error("flash option not implemented for this ROM: {option_name}")]
     OptionPatchNotImplemented { option_name: String },
 
+    // -- ROM DB errors --
+    /// The ECU HW/SW identifiers are not present in the ROM database whitelist.
+    ///
+    /// For high-risk operations (MG1/MD1 flashing and backups), callers should refuse
+    /// to proceed unless the exact identifiers are known and mapped to a memory layout.
+    #[error("unknown ROM for {ecu_type}: hw_part_number='{hw_part_number}', sw_version='{sw_version}'")]
+    UnknownRom {
+        ecu_type: String,
+        hw_part_number: String,
+        sw_version: String,
+    },
+
     // -- Backup errors --
     /// Failed to read ECU memory during backup.
     #[error("backup read failed at address 0x{address:08X}: {reason}")]
