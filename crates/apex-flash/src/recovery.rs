@@ -100,6 +100,22 @@ pub fn is_interrupted(point: &RecoveryPoint) -> bool {
     )
 }
 
+/// Check whether a recovery point is eligible for resume (skip-erase).
+///
+/// A flash can be safely resumed (erase skipped) when:
+/// 1. The recovery point shows the flash reached the **Writing** or
+///    **Verifying** phase (meaning erase completed successfully).
+/// 2. The tune checksum matches — the caller is flashing the same data
+///    that was being written when the flash was interrupted.
+///
+/// Returns `true` if skip-erase resume is safe.
+pub fn can_resume(point: &RecoveryPoint, tune_checksum: u32) -> bool {
+    matches!(
+        point.session.phase,
+        FlashPhase::Writing | FlashPhase::Verifying
+    ) && point.session.tune_checksum == tune_checksum
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -177,5 +193,59 @@ mod tests {
         let session = test_session();
         save_recovery_point(tmp.path(), &session).unwrap();
         assert!(has_recovery_point(tmp.path(), &session.ecu_id));
+    }
+
+    #[test]
+    fn can_resume_writing_phase_matching_checksum() {
+        let session = test_session(); // phase=Writing, checksum=0xDEADBEEF
+        let point = RecoveryPoint {
+            session,
+            tune_data_path: None,
+        };
+        assert!(can_resume(&point, 0xDEADBEEF));
+    }
+
+    #[test]
+    fn can_resume_rejects_mismatched_checksum() {
+        let session = test_session();
+        let point = RecoveryPoint {
+            session,
+            tune_data_path: None,
+        };
+        assert!(!can_resume(&point, 0xCAFEBABE));
+    }
+
+    #[test]
+    fn can_resume_rejects_setup_phase() {
+        let mut session = test_session();
+        session.phase = FlashPhase::Setup;
+        let point = RecoveryPoint {
+            session,
+            tune_data_path: None,
+        };
+        assert!(!can_resume(&point, 0xDEADBEEF));
+    }
+
+    #[test]
+    fn can_resume_rejects_erasing_phase() {
+        let mut session = test_session();
+        session.phase = FlashPhase::Erasing;
+        let point = RecoveryPoint {
+            session,
+            tune_data_path: None,
+        };
+        // Erasing phase means erase may not have completed — not safe to skip.
+        assert!(!can_resume(&point, 0xDEADBEEF));
+    }
+
+    #[test]
+    fn can_resume_accepts_verifying_phase() {
+        let mut session = test_session();
+        session.phase = FlashPhase::Verifying;
+        let point = RecoveryPoint {
+            session,
+            tune_data_path: None,
+        };
+        assert!(can_resume(&point, 0xDEADBEEF));
     }
 }

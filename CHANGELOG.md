@@ -5,6 +5,51 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.3.1] - 2026-02-13
+
+### Added
+
+- **`apex-transport`** — `Transport::receive()` method with default
+  implementation. Enables standalone response reads (without re-sending
+  the request), used by the UDS layer for NRC 0x78 handling. Existing
+  transport implementations are unaffected (default returns an error;
+  adapters that handle 0x78 internally don't need to override).
+- **`apex-uds`** — NRC 0x78 (ResponsePending) handling in
+  `UdsClient::send_request`. If a transport does not consume 0x78
+  internally, the UDS client polls `transport.receive()` with ISO 14229
+  P2\* timeouts (5 s × 100 retries max). Falls back to the original
+  behavior (surface as NRC error) if the transport doesn't support
+  `receive()`.
+- **`apex-flash`** — Flash resume on interrupted writes. When a recovery
+  point shows the previous flash reached the Writing phase (erase
+  completed) and the tune checksum matches, the erase step is skipped
+  and all blocks are re-transferred. Avoids unnecessary erase cycles
+  and reduces the window for double-erase brick scenarios.
+- **`apex-flash::recovery`** — `can_resume(point, checksum)` helper that
+  checks whether a recovery point is eligible for skip-erase resume.
+- **`apex-test-utils`** — `MockTransport::receive()` implementation,
+  `script_successful_flash_resume()` and
+  `script_successful_flash_resume_for_write()` helpers.
+- 8 new tests: 3 NRC 0x78 UDS tests, 2 flash resume integration tests,
+  5 `can_resume` unit tests (recovery module).
+
+### Fixed
+
+- **Block sequence counter wrap bug** — The TransferData block counter
+  used `(i % 255) + 1` which wraps 0xFF → 0x01. ISO 14229 specifies
+  the counter wraps 0xFF → 0x00. Fixed to `(i + 1) % 256` in all 6
+  locations (flash write, flash verify readback, backup read, bootloader
+  read, bootloader write, and 2 test fixtures). Would have caused
+  NRC 0x73 (Wrong block sequence counter) on any transfer exceeding
+  255 blocks.
+
+### Changed
+
+- `TracedTransport` now forwards `receive()` calls with RX logging.
+- Flash option application and checksum computation moved earlier in
+  `flash_ecu` (before recovery check) so the checksum is available
+  for resume comparison.
+
 ## [0.3.0] - 2026-02-12
 
 ### Added

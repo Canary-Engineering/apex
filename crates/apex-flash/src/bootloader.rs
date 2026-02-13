@@ -117,7 +117,8 @@ pub async fn read_bootloader<T: Transport>(
                 )),
             });
         }
-        let block_counter = ((i % 255) + 1) as u8;
+        // ISO 14229: block counter starts at 1, increments, wraps 0xFF → 0x00.
+        let block_counter = ((i + 1) % 256) as u8;
         let chunk = uds.transfer_data_read(block_counter).await?;
         let take = remaining.min(chunk.len());
         data.extend_from_slice(&chunk[..take]);
@@ -219,7 +220,8 @@ pub async fn write_bootloader<T: Transport>(
                 )),
             });
         }
-        let block_counter = ((i % 255) + 1) as u8;
+        // ISO 14229: block counter starts at 1, increments, wraps 0xFF → 0x00.
+        let block_counter = ((i + 1) % 256) as u8;
         uds.transfer_data_write(block_counter, chunk).await?;
     }
 

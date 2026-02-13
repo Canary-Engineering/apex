@@ -169,6 +169,14 @@ impl Transport for MockTransport {
         Ok(())
     }
 
+    async fn receive(&self, _timeout: Duration) -> Result<Bytes, CanaryError> {
+        let mut state = self.inner.lock().unwrap();
+        if state.responses.is_empty() {
+            return Err(CanaryError::Timeout { timeout_ms: 5000 });
+        }
+        state.responses.remove(0)
+    }
+
     fn adapter_info(&self) -> Option<&AdapterInfo> {
         // Cannot return a reference to data behind a Mutex; return None.
         // Use discover() or requests() for inspection.
@@ -252,6 +260,60 @@ pub fn script_successful_flash_for_write(
     mock.push_ok(&[0x71, 0x01, 0xFF, 0x00]);
     // RequestDownload positive response (0x74 + length format)
     let max_block_len = transfer_size + 2; // SID + block counter
+    mock.push_ok(&[
+        0x74,
+        0x20,
+        (max_block_len >> 8) as u8,
+        max_block_len as u8,
+    ]);
+    // TransferData blocks
+    for _ in 0..total_blocks {
+        mock.push_ok(&[0x76, 0x01]);
+    }
+    // RequestTransferExit
+    mock.push_ok(&[0x77]);
+}
+
+/// Script the mock transport for a successful **resumed** flash (erase skipped).
+///
+/// Use this when testing flash resume after an interrupted write. The mock is
+/// scripted without the erase routine response: session, security, download,
+/// transfer blocks, and transfer exit only.
+pub fn script_successful_flash_resume(mock: &MockTransport, engine_family: EngineFamily) {
+    script_successful_flash_resume_for_write(mock, engine_family, WriteType::Map);
+}
+
+/// Script the mock for a resumed flash with a specific write type (erase skipped).
+pub fn script_successful_flash_resume_for_write(
+    mock: &MockTransport,
+    engine_family: EngineFamily,
+    write_type: WriteType,
+) {
+    let ecu_type = EcuType::from_engine_family(engine_family);
+    let map = ecu_type.memory_map();
+    let cal = map.calibration_sector().expect("no calibration sector");
+    let size = match write_type {
+        WriteType::Map
+        | WriteType::StockMap
+        | WriteType::StockEraseUnlock
+        | WriteType::StockKeepUnlock => cal.size as usize,
+        WriteType::Full | WriteType::Long => {
+            let program = map.program_sector().expect("no program sector");
+            (cal.size + program.size) as usize
+        }
+    };
+    let transfer_size = map.transfer_size as usize;
+    let total_blocks = size.div_ceil(transfer_size);
+
+    // DiagnosticSessionControl positive response
+    mock.push_ok(&[0x50, 0x02]);
+    // SecurityAccess RequestSeed positive response
+    mock.push_ok(&[0x67, 0x01, 0x12, 0x34, 0x56, 0x78]);
+    // SecurityAccess SendKey positive response
+    mock.push_ok(&[0x67, 0x02]);
+    // NO erase routine response — erase is skipped on resume
+    // RequestDownload positive response
+    let max_block_len = transfer_size + 2;
     mock.push_ok(&[
         0x74,
         0x20,

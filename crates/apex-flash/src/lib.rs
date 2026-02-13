@@ -350,6 +350,18 @@ pub async fn flash_ecu<T: Transport>(
         }
     }
 
+    // -- Early: Apply options and compute checksum before recovery check --
+    // Options patch the calibration buffer in memory and don't need an ECU
+    // session, so we can compute the checksum early to compare with any
+    // existing recovery point.
+    let mut tune_data = config.tune_data.clone();
+    if !config.options.is_empty() {
+        patch::apply_options(&mut tune_data, &config.options, &config.ecu_id)?;
+    }
+    let expected_checksum = apex_tune_format::crc32(&tune_data);
+
+    // -- Recovery check: detect interrupted flash and determine resume --
+    let mut skip_erase = false;
     if let Some(base_dir) = config.recovery_base_dir.as_deref() {
         let recovery_ecu_id = make_recovery_ecu_id(config);
         emit_progress(
@@ -360,7 +372,19 @@ pub async fn flash_ecu<T: Transport>(
             "Checking Recovery Point",
         );
         if let Some(point) = recovery::load_recovery_point(base_dir, &recovery_ecu_id)? {
-            if recovery::is_interrupted(&point) {
+            if recovery::can_resume(&point, expected_checksum) {
+                // The previous flash reached the Writing/Verifying phase
+                // (erase completed) and the tune data matches. We can safely
+                // skip the erase and re-transfer all blocks.
+                skip_erase = true;
+                warnings.push(format!(
+                    "Resuming interrupted flash (erase already completed, \
+                     re-transferring all blocks from block 0; \
+                     previous progress: {}/{} blocks).",
+                    point.session.last_written_block,
+                    point.session.total_blocks
+                ));
+            } else if recovery::is_interrupted(&point) {
                 warnings.push("Retry a failed map flash".into());
             }
         }
@@ -371,7 +395,13 @@ pub async fn flash_ecu<T: Transport>(
             0,
             "Saving Recovery Point",
         );
-        update_recovery_point(config, session::FlashPhase::Setup, 0, 0, 0)?;
+        update_recovery_point(
+            config,
+            session::FlashPhase::Setup,
+            0,
+            0,
+            expected_checksum,
+        )?;
     }
 
     emit_progress(
@@ -411,12 +441,6 @@ pub async fn flash_ecu<T: Transport>(
     uds.security_access(SecurityLevel::Programming, key_derivation.as_ref())
         .await?;
 
-    // -- Phase 3: Apply options to calibration data --
-    let mut tune_data = config.tune_data.clone();
-    if !config.options.is_empty() {
-        patch::apply_options(&mut tune_data, &config.options, &config.ecu_id)?;
-    }
-    let expected_checksum = apex_tune_format::crc32(&tune_data);
     emit_progress(
         progress,
         ProgressPhase::Connecting,
@@ -425,8 +449,8 @@ pub async fn flash_ecu<T: Transport>(
         "Preparing the flash data.",
     );
 
-    // -- Phase 4: Erase target sector(s) (if ECU requires it) --
-    if map.erase_required {
+    // -- Phase 3: Erase target sector(s) (if ECU requires and not resuming) --
+    if map.erase_required && !skip_erase {
         update_recovery_point(config, session::FlashPhase::Erasing, 0, 0, 0)?;
         emit_progress(
             progress,
@@ -496,7 +520,8 @@ pub async fn flash_ecu<T: Transport>(
             &format!("Writing block {}/{}", i + 1, total_blocks),
         );
 
-        let block_counter = ((i % 255) + 1) as u8;
+        // ISO 14229: block counter starts at 1, increments, wraps 0xFF → 0x00.
+        let block_counter = ((i + 1) % 256) as u8;
 
         let mut attempts = 0u8;
         let max = config.max_retries.max(1);
@@ -571,7 +596,8 @@ pub async fn flash_ecu<T: Transport>(
                 total_verify_blocks as u32,
                 &format!("Verifying block {}/{}", i + 1, total_verify_blocks),
             );
-            let block_counter = ((i % 255) + 1) as u8;
+            // ISO 14229: block counter starts at 1, increments, wraps 0xFF → 0x00.
+            let block_counter = ((i + 1) % 256) as u8;
             let chunk = uds.transfer_data_read(block_counter).await?;
             let take = remaining.min(chunk.len());
             hasher.update(&chunk[..take]);
@@ -919,6 +945,144 @@ mod tests {
         };
         let result = flash_ecu(&mut uds, &config, None).await.unwrap();
         assert!(result.success);
+    }
+
+    #[tokio::test]
+    async fn flash_resume_skips_erase_on_interrupted_write() {
+        use tempfile::TempDir;
+        use apex_test_utils::{script_successful_flash_resume, uds_trace_steps};
+
+        let tmp = TempDir::new().unwrap();
+
+        // Compute the checksum of the tune data we'll flash.
+        let cal = test_calibration_data(EngineFamily::B58, 0xAA);
+        let expected_checksum = apex_tune_format::crc32(&cal);
+
+        // Simulate an interrupted flash: create a recovery point showing
+        // the Writing phase was reached (erase completed, some blocks written).
+        let recovery_session = session::FlashSessionState {
+            session_id: "interrupted-001".into(),
+            ecu_id: "resume-test-ecu".into(),
+            phase: session::FlashPhase::Writing,
+            last_written_block: 42,
+            total_blocks: 192,
+            tune_checksum: expected_checksum,
+            started_at: "2026-02-12T12:00:00Z".into(),
+            updated_at: "2026-02-12T12:01:30Z".into(),
+        };
+        recovery::save_recovery_point(tmp.path(), &recovery_session).unwrap();
+
+        // Script mock WITHOUT erase response — erase should be skipped.
+        let mock = MockTransport::new();
+        script_successful_flash_resume(&mock, EngineFamily::B58);
+
+        let mut uds = UdsClient::new(mock.clone());
+        let config = FlashConfig {
+            ecu_id: test_ecu_id(EngineFamily::B58),
+            tune_data: cal.clone(),
+            backup_verified: true,
+            options: vec![],
+            write_type: apex_tune_format::WriteType::Map,
+            reset_after_flash: false,
+            verify_after_flash: false,
+            max_retries: 1,
+            force_sw_version: None,
+            allow_unknown_rom: false,
+            preflash_conditions: None,
+            unlock_type: Some(UnlockType::Bench),
+            recovery_base_dir: Some(tmp.path().to_path_buf()),
+            recovery_ecu_id: Some("resume-test-ecu".into()),
+        };
+
+        let result = flash_ecu(&mut uds, &config, None).await.unwrap();
+        assert!(result.success, "resumed flash should succeed");
+        assert_eq!(result.checksum, expected_checksum);
+
+        // Verify the UDS trace does NOT contain an erase routine call.
+        let reqs = mock.requests();
+        let trace = uds_trace_steps(&reqs);
+        assert!(
+            !trace.iter().any(|s| s.starts_with("31:")),
+            "erase routine (0x31) should be skipped on resume, trace: {trace:?}"
+        );
+        // But should still have session, security, download, transfer, exit.
+        assert!(trace.iter().any(|s| s == "10:02"), "missing session enter");
+        assert!(trace.iter().any(|s| s == "27:01"), "missing security seed");
+        assert!(
+            trace.iter().any(|s| s.starts_with("34:")),
+            "missing request download"
+        );
+        assert!(trace.iter().any(|s| s == "36"), "missing transfer data");
+        assert!(trace.iter().any(|s| s == "37"), "missing transfer exit");
+
+        // Verify recovery point was cleared after success.
+        assert!(
+            !recovery::has_recovery_point(tmp.path(), "resume-test-ecu"),
+            "recovery point should be cleared after successful flash"
+        );
+
+        // All mock responses should be consumed.
+        assert_eq!(mock.remaining_responses(), 0);
+
+        // Result should contain a resume warning.
+        assert!(
+            result.warnings.iter().any(|w| w.contains("Resuming")),
+            "should have resume warning, got: {:?}",
+            result.warnings
+        );
+    }
+
+    #[tokio::test]
+    async fn flash_no_resume_when_checksum_differs() {
+        use tempfile::TempDir;
+
+        let tmp = TempDir::new().unwrap();
+
+        // Create a recovery point with a DIFFERENT checksum.
+        let recovery_session = session::FlashSessionState {
+            session_id: "interrupted-002".into(),
+            ecu_id: "checksum-test-ecu".into(),
+            phase: session::FlashPhase::Writing,
+            last_written_block: 10,
+            total_blocks: 192,
+            tune_checksum: 0xDEADDEAD, // Won't match actual tune
+            started_at: "2026-02-12T12:00:00Z".into(),
+            updated_at: "2026-02-12T12:01:30Z".into(),
+        };
+        recovery::save_recovery_point(tmp.path(), &recovery_session).unwrap();
+
+        // Script mock WITH erase — full flow expected since checksums differ.
+        let mock = MockTransport::new();
+        script_successful_flash(&mock, EngineFamily::B58);
+
+        let mut uds = UdsClient::new(mock.clone());
+        let cal = test_calibration_data(EngineFamily::B58, 0xBB);
+        let config = FlashConfig {
+            ecu_id: test_ecu_id(EngineFamily::B58),
+            tune_data: cal,
+            backup_verified: true,
+            options: vec![],
+            write_type: apex_tune_format::WriteType::Map,
+            reset_after_flash: false,
+            verify_after_flash: false,
+            max_retries: 1,
+            force_sw_version: None,
+            allow_unknown_rom: false,
+            preflash_conditions: None,
+            unlock_type: Some(UnlockType::Bench),
+            recovery_base_dir: Some(tmp.path().to_path_buf()),
+            recovery_ecu_id: Some("checksum-test-ecu".into()),
+        };
+
+        let result = flash_ecu(&mut uds, &config, None).await.unwrap();
+        assert!(result.success, "full flash should succeed");
+
+        // Should NOT have a "Resuming" warning — checksums differ, so full flow.
+        assert!(
+            !result.warnings.iter().any(|w| w.contains("Resuming")),
+            "should NOT resume when checksums differ, got: {:?}",
+            result.warnings
+        );
     }
 
     #[tokio::test]

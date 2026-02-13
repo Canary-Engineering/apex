@@ -189,6 +189,19 @@ impl<T: Transport> Transport for TracedTransport<T> {
         res
     }
 
+    async fn receive(&self, timeout: Duration) -> Result<Bytes, CanaryError> {
+        let res = self.inner.receive(timeout).await;
+        match &res {
+            Ok(resp) => {
+                let _ = self.log_rx(resp.as_ref()).await;
+            }
+            Err(e) => {
+                let _ = self.log_err(&format!("receive: {e}")).await;
+            }
+        }
+        res
+    }
+
     fn adapter_info(&self) -> Option<&AdapterInfo> {
         self.inner.adapter_info()
     }

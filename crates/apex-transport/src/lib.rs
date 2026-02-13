@@ -182,6 +182,25 @@ pub trait Transport: Send + Sync {
     /// (e.g., ECU reset where no response is expected).
     async fn send(&self, request: &Bytes) -> Result<(), CanaryError>;
 
+    /// Receive a response frame without sending a new request.
+    ///
+    /// Used by the UDS layer to handle NRC 0x78 (ResponsePending): after
+    /// the initial `send_receive` returns a 0x78 response, the UDS client
+    /// calls `receive` in a loop to wait for the ECU's real response.
+    ///
+    /// Transports that already handle NRC 0x78 internally in their
+    /// `send_receive` implementation (WiFi, ENET, FTDI) do not need to
+    /// override this — the UDS layer will never see 0x78 from them.
+    ///
+    /// The default implementation returns an error, signaling that the
+    /// transport does not support standalone receive. The UDS layer will
+    /// then surface the 0x78 as a normal NRC error.
+    async fn receive(&self, _timeout: Duration) -> Result<Bytes, CanaryError> {
+        Err(CanaryError::Internal(
+            "standalone receive not supported by this transport".into(),
+        ))
+    }
+
     /// Get information about the currently connected adapter.
     ///
     /// Returns `None` if not connected.

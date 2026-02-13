@@ -26,7 +26,8 @@ async fn read_bootloader_happy_path() {
 
     // TransferData read blocks: [0x76, ctr, data...]
     for i in 0..total_blocks {
-        let block_counter = ((i % 255) + 1) as u8;
+        // ISO 14229: block counter starts at 1, wraps 0xFF → 0x00.
+        let block_counter = ((i + 1) % 256) as u8;
         let mut resp = vec![0x76, block_counter];
         resp.extend(vec![0xAB; transfer_size]);
         mock.push_response(Ok(Bytes::from(resp)));
@@ -84,7 +85,8 @@ async fn validate_bootloader_returns_crc32_of_read_data() {
         max_block_len as u8,
     ]);
     for i in 0..total_blocks {
-        let block_counter = ((i % 255) + 1) as u8;
+        // ISO 14229: block counter starts at 1, wraps 0xFF → 0x00.
+        let block_counter = ((i + 1) % 256) as u8;
         let mut resp = vec![0x76, block_counter];
         resp.extend(vec![0xCD; transfer_size]);
         mock.push_response(Ok(Bytes::from(resp)));

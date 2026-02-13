@@ -19,13 +19,12 @@ This file tracks what is intentionally stubbed or not implemented yet.
 Current FTDI/K+DCAN ISO-TP behavior is sufficient for deterministic mock tests and basic requests but is not a full production-grade stack yet:
 
 - TX honors FlowControl block size (BS) and separation time (STmin), but the ISO-TP stack is still minimal and has not been validated across a wide range of adapters/ECUs.
-- NRC `0x78` (response pending) handling is implemented in the FTDI, ENET, and WiFi adapter transports, but not in the generic UDS layer for all transports.
+- NRC `0x78` (response pending) is handled at **two layers**: (1) the FTDI, ENET, and WiFi adapters handle it internally in `send_receive`, and (2) the UDS client layer (`UdsClient::send_request`) catches any 0x78 that leaks through and polls `transport.receive()` with P2\* timeouts. Transports that handle 0x78 internally do not need to implement `receive()`.
 
 ## Flash Feature Gaps
 
 - Optional post-flash readback CRC verification exists (`FlashConfig.verify_after_flash`). ECU-side integrity routine parity is not implemented.
-- No partial resume logic exists if verification fails (or if the flash is interrupted).
-- Flash recovery does not implement resume-from-last-written-block.
+- Flash recovery detects interrupted flashes and skips the erase step on resume (safe re-transfer of all blocks). Resume-from-exact-last-block (partial transfer skip) is not implemented yet — all blocks are re-transferred for safety.
 - Option patch pipeline exists, but all options are stubbed as `OptionPatchNotImplemented` (ROM patch DB not integrated).
 - ROM DB whitelist exists (`apex-common`), but it currently contains only TEST-only entries and must be populated from real ECU ID reads (HW/SW strings). MG1/MD1 ops refuse unknown ROMs by default.
 - OTS signature verification/re-signing is not implemented (RSA stubs only).

@@ -45,6 +45,18 @@ const DEFAULT_TIMEOUT: Duration = Duration::from_secs(5);
 /// UDS Negative Response service ID.
 const NRC_SERVICE_ID: u8 = 0x7F;
 
+/// NRC 0x78 — Request correctly received, response pending.
+const NRC_RESPONSE_PENDING: u8 = 0x78;
+
+/// Maximum NRC 0x78 retries before giving up.
+///
+/// Each retry waits up to P2* (5 seconds), so 100 retries covers ~8 minutes
+/// worst-case — enough for long ECU operations like flash erase.
+const MAX_RESPONSE_PENDING_LOOPS: u32 = 100;
+
+/// P2* extended timeout used when polling after NRC 0x78 (ISO 14229).
+const P2_STAR_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// A UDS client bound to a [`Transport`] implementation.
 ///
 /// Provides typed methods for each UDS service, handling request construction,
@@ -104,6 +116,11 @@ impl<T: Transport> UdsClient<T> {
     /// Handles negative response detection (NRC 0x7F) and converts them
     /// into [`CanaryError::UdsNegativeResponse`].
     ///
+    /// NRC 0x78 (ResponsePending) is handled transparently: if the
+    /// transport does not consume 0x78 internally, the UDS client will
+    /// poll `transport.receive()` until the ECU sends the real response
+    /// or retries are exhausted.
+    ///
     /// # Parameters
     ///
     /// - `request`: Raw UDS request bytes (service ID + data).
@@ -118,6 +135,19 @@ impl<T: Transport> UdsClient<T> {
             .send_receive(&request_bytes, self.timeout)
             .await?;
 
+        // Handle NRC 0x78 (ResponsePending): the ECU accepted the request
+        // but needs more processing time. Poll transport.receive() for
+        // the real response, transparently to the caller.
+        //
+        // Most adapters (WiFi, ENET, FTDI) already handle 0x78 internally,
+        // so this path is a safety net for transports that don't.
+        if response.len() >= 3
+            && response[0] == NRC_SERVICE_ID
+            && response[2] == NRC_RESPONSE_PENDING
+        {
+            return self.poll_pending_response(response[1]).await;
+        }
+
         // Check for negative response (0x7F <service> <NRC>)
         if response.len() >= 3 && response[0] == NRC_SERVICE_ID {
             let service = response[1];
@@ -131,6 +161,57 @@ impl<T: Transport> UdsClient<T> {
         }
 
         Ok(response)
+    }
+
+    /// Poll the transport for the real response after NRC 0x78.
+    ///
+    /// The ECU has acknowledged the request but is still processing.
+    /// We call `transport.receive()` repeatedly until we get the real
+    /// response, another NRC (error), or exhaust retries.
+    ///
+    /// If the transport does not support standalone `receive()`, we
+    /// fall back to surfacing 0x78 as a normal NRC error.
+    async fn poll_pending_response(&self, service: u8) -> Result<Bytes, CanaryError> {
+        for _ in 0..MAX_RESPONSE_PENDING_LOOPS {
+            match self.transport.receive(P2_STAR_TIMEOUT).await {
+                Ok(resp) => {
+                    // Another 0x78 — ECU still processing, loop again.
+                    if resp.len() >= 3
+                        && resp[0] == NRC_SERVICE_ID
+                        && resp[2] == NRC_RESPONSE_PENDING
+                    {
+                        continue;
+                    }
+                    // Real negative response — surface the error.
+                    if resp.len() >= 3 && resp[0] == NRC_SERVICE_ID {
+                        return Err(CanaryError::UdsNegativeResponse {
+                            service: resp[1],
+                            nrc: resp[2],
+                            description: describe_nrc(resp[2]),
+                        });
+                    }
+                    // Positive response.
+                    return Ok(resp);
+                }
+                Err(CanaryError::Internal(_)) => {
+                    // transport.receive() not supported — the adapter should
+                    // have handled NRC 0x78 internally but didn't. Surface
+                    // the 0x78 as an error so the caller knows.
+                    return Err(CanaryError::UdsNegativeResponse {
+                        service,
+                        nrc: NRC_RESPONSE_PENDING,
+                        description: describe_nrc(NRC_RESPONSE_PENDING),
+                    });
+                }
+                Err(e) => return Err(e),
+            }
+        }
+
+        // Exhausted retries — likely a stuck ECU.
+        Err(CanaryError::Timeout {
+            timeout_ms: MAX_RESPONSE_PENDING_LOOPS as u64
+                * P2_STAR_TIMEOUT.as_millis() as u64,
+        })
     }
 
     /// Enter a diagnostic session (e.g. Programming for flash).
@@ -814,6 +895,52 @@ mod tests {
         let reqs = mock.requests();
         assert_eq!(reqs.len(), 1);
         assert_eq!(reqs[0].as_ref(), &[0x3E, 0x80]);
+    }
+
+    #[tokio::test]
+    async fn send_request_handles_nrc_0x78_then_positive() {
+        let mock = MockTransport::new();
+        // First response is NRC 0x78 (ResponsePending)
+        mock.push_nrc(0x10, 0x78);
+        // Real positive response arrives via receive()
+        mock.push_ok(&[0x50, 0x02]);
+
+        let client = UdsClient::new(mock);
+        let resp = client.send_request(&[0x10, 0x02]).await.unwrap();
+        assert_eq!(resp[0], 0x50);
+        assert_eq!(resp[1], 0x02);
+    }
+
+    #[tokio::test]
+    async fn send_request_handles_multiple_nrc_0x78() {
+        let mock = MockTransport::new();
+        // Three consecutive NRC 0x78 before the real response
+        mock.push_nrc(0x27, 0x78);
+        mock.push_nrc(0x27, 0x78);
+        mock.push_nrc(0x27, 0x78);
+        // Real positive response
+        mock.push_ok(&[0x67, 0x01, 0xAA, 0xBB, 0xCC, 0xDD]);
+
+        let client = UdsClient::new(mock);
+        let resp = client.send_request(&[0x27, 0x01]).await.unwrap();
+        assert_eq!(resp[0], 0x67);
+    }
+
+    #[tokio::test]
+    async fn send_request_handles_nrc_0x78_then_real_nrc() {
+        let mock = MockTransport::new();
+        // NRC 0x78 first, then a real error
+        mock.push_nrc(0x34, 0x78);
+        mock.push_nrc(0x34, 0x70); // Upload/download not accepted
+
+        let client = UdsClient::new(mock);
+        let err = client.send_request(&[0x34, 0x00]).await.unwrap_err();
+        match err {
+            CanaryError::UdsNegativeResponse { nrc, .. } => {
+                assert_eq!(nrc, 0x70, "should get real NRC after 0x78, not 0x78 itself");
+            }
+            other => panic!("expected UdsNegativeResponse, got: {other}"),
+        }
     }
 
     #[tokio::test]
