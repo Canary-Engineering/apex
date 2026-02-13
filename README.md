@@ -45,7 +45,7 @@ cargo doc --open   # browse API docs
 
 **Using the library:** Add the crates you need to your `Cargo.toml` (e.g. `apex-flash`, `apex-uds`, `apex-adapter` with feature `serial`). Create a `Transport` (e.g. `FtdiAdapter`), wrap it in `UdsClient`, then call `apex_flash::flash_ecu` or `apex_backup::create_backup`. See each crate's `lib.rs` and docs for details.
 
-**MHD Universal WiFi adapter (HSFZ over TCP):** If you're targeting the same adapter class used by the MHD app (universal WiFi), the expected link is:
+**Universal WiFi adapter (HSFZ over TCP):** If you're targeting a common WiFi OBD adapter class that exposes BMW **HSFZ** framing over TCP, the expected link is:
 
 - WiFi AP: connect your host to the adapter
 - Adapter IP: `192.168.4.1`
@@ -56,10 +56,10 @@ There are example programs in `crates/apex-adapter/examples/` to probe the adapt
 
 ```bash
 # Probe adapter reachability + basic port sanity check
-cargo run -p apex-adapter --example mhd_wifi_probe
+cargo run -p apex-adapter --example wifi_probe
 
 # Scan target logical address and read ECU IDs (VIN/HW/SW DIDs)
-cargo run -p apex-adapter --example mhd_wifi_read_ecu_id
+cargo run -p apex-adapter --example wifi_read_ecu_id
 ```
 
 ---
@@ -154,7 +154,7 @@ The stack is in place for **bench-unlocked** B58 Gen1 ECUs (Bosch **MG1**):
 **You must:**
 
 - Use an ECU that is already bench-unlocked (one-time physical step).
-- Use a supported transport (recommended: **MHD Universal WiFi** or **ENET**, both HSFZ/TCP).
+- Use a supported transport (recommended: **WiFi/HSFZ** or **ENET/HSFZ**, both HSFZ/TCP).
 - Provide an explicit unlock state to flashing code: `FlashConfig.unlock_type = Some(UnlockType::Bench)` (MG1/MD1 flashes are rejected without it).
 - Keep `FlashConfig.options` empty unless you implement ROM-specific patch data (`apex-flash/src/patch.rs` currently stubs options).
 - Create and verify a stock backup before first flash (the flash API enforces `backup_verified = true`).
@@ -164,7 +164,7 @@ The stack is in place for **bench-unlocked** B58 Gen1 ECUs (Bosch **MG1**):
 - Read the ECU IDs over UDS (preferred) and use them as your ROM DB key:
 
   ```bash
-  cargo run -p apex-adapter --example mhd_wifi_read_ecu_id
+  cargo run -p apex-adapter --example wifi_read_ecu_id
   ```
 
 - Add the exact identifiers to `crates/apex-common/src/rom_db.rs` (engine family + `hw_part_number` + `sw_version`) and bind them to the correct `EcuType` and `EcuMemoryMap`.

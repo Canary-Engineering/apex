@@ -11,7 +11,7 @@ This file tracks what is intentionally stubbed or not implemented yet.
 
 - `apex-adapter::ftdi` is implemented only behind feature `serial`.
 - `apex-adapter::enet` is implemented (HSFZ over TCP).
-- `apex-adapter::wifi` is implemented for the common MHD-style WiFi adapter class (HSFZ over TCP to `192.168.4.1:6801`).
+- `apex-adapter::wifi` is implemented for a common HSFZ-over-TCP WiFi adapter class (default: `192.168.4.1:6801`).
 - `ConnectionType::LegacyWifi` exists as a modeled connection type, but there is no adapter implementation for it yet.
 
 ## ISO-TP Robustness

@@ -7,7 +7,7 @@ use bytes::Bytes;
 
 fn usage() -> ! {
     eprintln!(
-        "Usage: mhd_wifi_read_ecu_id [adapter_ip] [port] [src_hex] [dst_hex]\n\
+        "Usage: wifi_read_ecu_id [adapter_ip] [port] [src_hex] [dst_hex]\n\
          \n\
          Defaults:\n\
          - adapter_ip: 192.168.4.1\n\
@@ -16,8 +16,8 @@ fn usage() -> ! {
          - dst_hex: (auto-scan)\n\
          \n\
          Examples:\n\
-         cargo run -p apex-adapter --example mhd_wifi_read_ecu_id -- 192.168.4.1\n\
-         cargo run -p apex-adapter --example mhd_wifi_read_ecu_id -- 192.168.4.1 6801 0xF4 0x10\n\
+         cargo run -p apex-adapter --example wifi_read_ecu_id -- 192.168.4.1\n\
+         cargo run -p apex-adapter --example wifi_read_ecu_id -- 192.168.4.1 6801 0xF4 0x10\n\
          \n\
          Env:\n\
          - APEX_WIFI_TIMEOUT_MS (default: 500)\n\
@@ -169,7 +169,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                  Try:\n\
                  - Increase timeout: APEX_WIFI_TIMEOUT_MS=1500\n\
                  - Scan all dst: APEX_WIFI_SCAN_ALL=1\n\
-                 - Verify the adapter exposes tcp/6801 (run mhd_wifi_probe)\n\
+                 - Verify the adapter exposes tcp/6801 (run wifi_probe)\n\
                  - Use an ENET cable if your adapter does not expose HSFZ"
             );
             std::process::exit(1);
@@ -206,8 +206,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("\nPaste these 3 things into Cursor:");
     println!("hw_part_number = <use SPARE_PART_NUMBER (F187) if present; otherwise HW_VERSION (F191)>");
     println!("sw_version = <SW_VERSION (F189)>");
-    println!("Transport: MHD WiFi adapter -> {ip}:{port} (HSFZ), src=0x{src:02X}, dst=0x{dst:02X}");
+    println!("Transport: WiFi adapter -> {ip}:{port} (HSFZ), src=0x{src:02X}, dst=0x{dst:02X}");
 
     Ok(())
 }
-

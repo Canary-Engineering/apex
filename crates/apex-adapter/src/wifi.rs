@@ -1,6 +1,6 @@
 //! Wireless OBD adapter transport implementation.
 //!
-//! For the current MHD universal WiFi adapter class, the on-wire diagnostic protocol
+//! For a common universal WiFi adapter class, the on-wire diagnostic protocol
 //! matches ENET/HSFZ framing (UDS over TCP, typically port 6801) while the physical
 //! link is WiFi.
 //!

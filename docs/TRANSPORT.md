@@ -87,7 +87,7 @@ Notes:
 If you're connected to a WiFi adapter AP and want to quickly determine what it exposes (ENET/HSFZ vs DoIP vs "something else"), a small port probe example exists:
 
 ```bash
-cargo run -p apex-adapter --example mhd_wifi_probe -- 192.168.4.1
+cargo run -p apex-adapter --example wifi_probe -- 192.168.4.1
 ```
 
 Notes:
