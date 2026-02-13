@@ -45,6 +45,23 @@ cargo doc --open   # browse API docs
 
 **Using the library:** Add the crates you need to your `Cargo.toml` (e.g. `apex-flash`, `apex-uds`, `apex-adapter` with feature `serial`). Create a `Transport` (e.g. `FtdiAdapter`), wrap it in `UdsClient`, then call `apex_flash::flash_ecu` or `apex_backup::create_backup`. See each crate's `lib.rs` and docs for details.
 
+**MHD Universal WiFi adapter (HSFZ over TCP):** If you're targeting the same adapter class used by the MHD app (universal WiFi), the expected link is:
+
+- WiFi AP: connect your host to the adapter
+- Adapter IP: `192.168.4.1`
+- TCP port: `6801`
+- Framing: BMW **HSFZ** (UDS payloads wrapped in a small header)
+
+There are example programs in `crates/apex-adapter/examples/` to probe the adapter and read ECU ID strings:
+
+```bash
+# Probe adapter reachability + basic port sanity check
+cargo run -p apex-adapter --example mhd_wifi_probe
+
+# Scan target logical address and read ECU IDs (VIN/HW/SW DIDs)
+cargo run -p apex-adapter --example mhd_wifi_read_ecu_id
+```
+
 ---
 
 ## Docs
@@ -128,13 +145,34 @@ Supported parse paths in `apex-tune-format`:
 
 ## B58 Gen1 (MG1) flash readiness
 
-The stack is in place for **bench-unlocked** B58 Gen1 ECUs:
+The stack is in place for **bench-unlocked** B58 Gen1 ECUs (Bosch **MG1**):
 
 - MG1 memory map (calibration 0x810000, 192 KB, 1 KB transfer)
 - CRC 4-byte seed/key (Mg1KeyDerivation, matches community reference)
 - Flow: programming session → security access 0x01/0x02 → request download → transfer data → transfer exit
 
-**You must:** use an ECU that is already bench-unlocked (one-time physical step); use a K+DCAN adapter and build `apex-adapter` with feature `serial` for desktop; ensure a stock backup exists before flashing. The flash flow includes an automatic **erase** step (UDS RoutineControl 0xFF00 with address+length parameters) before download when the ECU memory map requires it, as well as block-level retry and optional ECU reset after flash.
+**You must:**
+
+- Use an ECU that is already bench-unlocked (one-time physical step).
+- Use a supported transport (recommended: **MHD Universal WiFi** or **ENET**, both HSFZ/TCP).
+- Provide an explicit unlock state to flashing code: `FlashConfig.unlock_type = Some(UnlockType::Bench)` (MG1/MD1 flashes are rejected without it).
+- Keep `FlashConfig.options` empty unless you implement ROM-specific patch data (`apex-flash/src/patch.rs` currently stubs options).
+- Create and verify a stock backup before first flash (the flash API enforces `backup_verified = true`).
+
+**ROM DB gate (important safety requirement):** For high-risk ECU types (MG1/MD1), `apex-flash` and `apex-backup` now require the ECU's exact HW/SW identifiers to be present in the ROM whitelist (`apex-common` ROM DB). If your ROM is unknown, flashing/backups fail with `CanaryError::UnknownRom` by default.
+
+- Read the ECU IDs over UDS (preferred) and use them as your ROM DB key:
+
+  ```bash
+  cargo run -p apex-adapter --example mhd_wifi_read_ecu_id
+  ```
+
+- Add the exact identifiers to `crates/apex-common/src/rom_db.rs` (engine family + `hw_part_number` + `sw_version`) and bind them to the correct `EcuType` and `EcuMemoryMap`.
+- If you absolutely must proceed without a ROM DB entry, `FlashConfig.allow_unknown_rom = true` will fall back to engine-family defaults. This is higher risk and is intentionally opt-in.
+
+**Negotiated transfer sizing:** `UdsClient::request_download` / `request_upload` parse the ECU's 0x74/0x75 response and clamp chunking to the ECU-provided max block length. Flash writes no longer pad every block to a fixed size (padding can overrun the declared download length on some ECUs).
+
+**Verification:** Set `FlashConfig.verify_after_flash = true` to read back the written calibration area and CRC it before declaring success (supported for calibration-only writes).
 
 If you want unlock/re-lock/bootloader install flows (as exposed by commercial apps), those are intentionally treated as **dangerous** and are behind a separate opt-in surface: `apex_flash::dangerous` (feature `dangerous-unlock-ops`).
 
