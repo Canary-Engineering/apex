@@ -44,6 +44,11 @@ pub enum UnlockType {
 
 impl UnlockType {
     /// Whether the ECU is in a state suitable for flashing.
+    ///
+    /// **Note:** This only checks the unlock *type* in isolation. For ECUs
+    /// that require a bench unlock (MG1/MD1), callers should also verify
+    /// the unlock type is compatible with the ECU's requirements using
+    /// [`can_flash_ecu`](Self::can_flash_ecu).
     pub fn can_flash(&self) -> bool {
         matches!(
             self,
@@ -51,14 +56,46 @@ impl UnlockType {
         )
     }
 
+    /// Whether the ECU is in a state suitable for flashing, considering
+    /// the ECU type's unlock requirements.
+    ///
+    /// For ECUs requiring bench unlock (MG1/MD1), `Basic` (OBD-only) unlock
+    /// is insufficient — this method returns `false` in that case.
+    pub fn can_flash_ecu(&self, ecu_type: crate::EcuType) -> bool {
+        if !self.can_flash() {
+            return false;
+        }
+        let req = super::unlock_requirement(ecu_type);
+        if matches!(
+            req.method,
+            super::UnlockMethod::Bench | super::UnlockMethod::BenchFull
+        ) {
+            // Bench-unlock-required ECUs need Bench or Plus, not just Basic.
+            return matches!(self, Self::Bench | Self::Plus { .. } | Self::NotRequired);
+        }
+        true
+    }
+
     /// Whether the ECU needs recovery before it can be flashed.
     pub fn needs_recovery(&self) -> bool {
         matches!(self, Self::Corrupted | Self::ThirdPartyCorrupted { .. })
     }
 
-    /// Whether a bench unlock is required but not yet performed.
-    pub fn needs_bench_unlock(&self) -> bool {
-        matches!(self, Self::None)
+    /// Whether this unlock state indicates a bench unlock is still needed.
+    ///
+    /// Returns `true` for `None` (locked) and `Basic` (OBD-only, insufficient
+    /// for bench-required ECUs). Callers should combine this with the ECU
+    /// type's unlock requirement to determine if action is needed.
+    pub fn needs_bench_unlock(&self, ecu_type: crate::EcuType) -> bool {
+        let req = super::unlock_requirement(ecu_type);
+        if !matches!(
+            req.method,
+            super::UnlockMethod::Bench | super::UnlockMethod::BenchFull
+        ) {
+            return false;
+        }
+        // For bench-required ECUs, anything other than Bench/Plus needs bench unlock.
+        !matches!(self, Self::Bench | Self::Plus { .. })
     }
 }
 
@@ -145,6 +182,31 @@ mod tests {
         assert!(UnlockType::NotRequired.can_flash());
         assert!(!UnlockType::None.can_flash());
         assert!(!UnlockType::Corrupted.can_flash());
+    }
+
+    #[test]
+    fn can_flash_ecu_considers_bench_requirement() {
+        // MG1 requires bench unlock — Basic alone is not sufficient.
+        assert!(!UnlockType::Basic.can_flash_ecu(EcuType::Mg1));
+        assert!(UnlockType::Bench.can_flash_ecu(EcuType::Mg1));
+        assert!(UnlockType::Plus {
+            version: "1.0".into()
+        }
+        .can_flash_ecu(EcuType::Mg1));
+        // MSD80 doesn't require bench unlock — Basic is sufficient.
+        assert!(UnlockType::Basic.can_flash_ecu(EcuType::Msd80));
+        // Corrupted never allows flashing.
+        assert!(!UnlockType::Corrupted.can_flash_ecu(EcuType::Msd80));
+    }
+
+    #[test]
+    fn needs_bench_unlock_considers_ecu_type() {
+        // MG1 requires bench: None and Basic both need bench unlock.
+        assert!(UnlockType::None.needs_bench_unlock(EcuType::Mg1));
+        assert!(UnlockType::Basic.needs_bench_unlock(EcuType::Mg1));
+        assert!(!UnlockType::Bench.needs_bench_unlock(EcuType::Mg1));
+        // MSD80 doesn't require bench unlock at all.
+        assert!(!UnlockType::None.needs_bench_unlock(EcuType::Msd80));
     }
 
     #[test]

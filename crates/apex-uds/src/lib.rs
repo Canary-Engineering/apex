@@ -86,7 +86,7 @@ impl<T: Transport> UdsClient<T> {
     /// Create a new UDS client using the given transport.
     ///
     /// The client starts in the `DiagnosticSession::Default` session.
-    /// Call `enter_session` (when implemented) to switch to extended
+    /// Call [`enter_session`](Self::enter_session) to switch to extended
     /// or programming sessions as needed.
     pub fn new(transport: T) -> Self {
         Self {
@@ -209,8 +209,7 @@ impl<T: Transport> UdsClient<T> {
 
         // Exhausted retries — likely a stuck ECU.
         Err(CanaryError::Timeout {
-            timeout_ms: MAX_RESPONSE_PENDING_LOOPS as u64
-                * P2_STAR_TIMEOUT.as_millis() as u64,
+            timeout_ms: MAX_RESPONSE_PENDING_LOOPS as u64 * P2_STAR_TIMEOUT.as_millis() as u64,
         })
     }
 
@@ -238,10 +237,17 @@ impl<T: Transport> UdsClient<T> {
         let key_sub = level.send_key_sub();
         let req = [0x27u8, seed_sub];
         let resp = self.send_request(&req).await?;
+        // ISO 14229: positive response SID = request SID + 0x40 = 0x67.
         if resp.len() < 2 {
             return Err(CanaryError::Internal(
                 "security access response too short".into(),
             ));
+        }
+        if resp[0] != 0x67 {
+            return Err(CanaryError::Internal(format!(
+                "unexpected security access response SID: expected 0x67, got 0x{:02X}",
+                resp[0]
+            )));
         }
         let seed_len = key_derivation.algorithm().seed_length();
         if resp.len() < 2 + seed_len {
@@ -335,10 +341,17 @@ impl<T: Transport> UdsClient<T> {
     pub async fn transfer_data_read(&self, block_counter: u8) -> Result<Bytes, CanaryError> {
         let req = [transfer::TRANSFER_DATA, block_counter];
         let resp = self.send_request(&req).await?;
+        // ISO 14229: positive response SID = 0x36 + 0x40 = 0x76.
         if resp.len() < 2 {
             return Err(CanaryError::Internal(
                 "transfer data response too short".into(),
             ));
+        }
+        if resp[0] != 0x76 {
+            return Err(CanaryError::Internal(format!(
+                "unexpected TransferData response SID: expected 0x76, got 0x{:02X}",
+                resp[0]
+            )));
         }
         Ok(resp.slice(2..))
     }
@@ -369,12 +382,18 @@ impl<T: Transport> UdsClient<T> {
     pub async fn read_data_by_identifier(&self, did: u16) -> Result<Bytes, CanaryError> {
         let req = [data::READ_DATA_BY_ID, (did >> 8) as u8, did as u8];
         let resp = self.send_request(&req).await?;
-        // Positive response format:
-        // [0x62] [DID hi] [DID lo] [data...]
+        // ISO 14229: positive response SID = 0x22 + 0x40 = 0x62.
+        // Format: [0x62] [DID hi] [DID lo] [data...]
         if resp.len() < 3 {
             return Err(CanaryError::Internal(
                 "readDataByIdentifier response too short".into(),
             ));
+        }
+        if resp[0] != 0x62 {
+            return Err(CanaryError::Internal(format!(
+                "unexpected ReadDataByIdentifier response SID: expected 0x62, got 0x{:02X}",
+                resp[0]
+            )));
         }
         Ok(resp.slice(3..))
     }
@@ -383,7 +402,14 @@ impl<T: Transport> UdsClient<T> {
     pub async fn write_data_by_identifier(&self, did: u16, data: &[u8]) -> Result<(), CanaryError> {
         let mut req = vec![data::WRITE_DATA_BY_ID, (did >> 8) as u8, did as u8];
         req.extend(data);
-        self.send_request(&req).await?;
+        let resp = self.send_request(&req).await?;
+        // ISO 14229: positive response SID = 0x2E + 0x40 = 0x6E.
+        if !resp.is_empty() && resp[0] != 0x6E {
+            return Err(CanaryError::Internal(format!(
+                "unexpected WriteDataByIdentifier response SID: expected 0x6E, got 0x{:02X}",
+                resp[0]
+            )));
+        }
         Ok(())
     }
 
@@ -446,11 +472,12 @@ impl<T: Transport> UdsClient<T> {
     /// Same as [`tester_present`](Self::tester_present) but the ECU won't
     /// send a positive response. Useful for reducing bus traffic during
     /// continuous keepalive.
+    ///
+    /// Transport errors are propagated to the caller.
     pub async fn tester_present_silent(&self) -> Result<(), CanaryError> {
         // 0x3E 0x80 = TesterPresent, suppressPositiveResponse = true
         let req = [0x3Eu8, 0x80];
-        self.transport.send(&Bytes::copy_from_slice(&req)).await?;
-        Ok(())
+        self.transport.send(&Bytes::copy_from_slice(&req)).await
     }
 
     /// Start a runtime map switch via UDS RoutineControl (0x31).
@@ -533,7 +560,10 @@ impl<T: Transport> UdsClient<T> {
     }
 }
 
-fn parse_transfer_max_block_len(resp: &[u8], expected_positive_sid: u8) -> Result<usize, CanaryError> {
+fn parse_transfer_max_block_len(
+    resp: &[u8],
+    expected_positive_sid: u8,
+) -> Result<usize, CanaryError> {
     // ISO 14229-1 positive response:
     // - RequestDownload: 0x74 [LengthFormatIdentifier] [maxNumberOfBlockLength...]
     // - RequestUpload:   0x75 [LengthFormatIdentifier] [maxNumberOfBlockLength...]

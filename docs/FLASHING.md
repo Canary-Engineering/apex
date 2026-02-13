@@ -58,7 +58,7 @@ The flow below is the exact ordering enforced by integration tests using a scrip
    - Parse the positive response (`0x74`) to obtain `maxNumberOfBlockLength` and clamp the TransferData payload size to:
      - `min(map.transfer_size, ecu_max_payload)`
    - For each block:
-     - TransferData `0x36` with a 1-based block counter, wrapping every 255 blocks.
+     - TransferData `0x36` with a 1-based block counter, wrapping modulo 256 (0xFF → 0x00) per ISO 14229.
      - Blocks are sent without padding; the final block may be smaller than the negotiated maximum.
      - Retries are applied per block up to `max_retries`.
    - RequestTransferExit `0x37`.

@@ -88,7 +88,7 @@ async fn read_did_optional<T: Transport>(
     match uds.read_data_by_identifier(did).await {
         Ok(b) => Ok(Some(b)),
         Err(CanaryError::UdsNegativeResponse { service, nrc, .. })
-            if service == 0x22 && nrc == 0x31 =>
+            if service == crate::data::READ_DATA_BY_ID && nrc == 0x31 =>
         {
             // requestOutOfRange -> DID not supported by this ECU/ROM.
             Ok(None)
@@ -112,7 +112,9 @@ fn parse_vin(bytes: &[u8]) -> Option<String> {
 ///
 /// This assumes the transport is already pointed at the correct ECU/module
 /// (e.g. correct HSFZ logical `dst` for ENET/WiFi transports).
-pub async fn read_ecu_id_strings<T: Transport>(uds: &UdsClient<T>) -> Result<EcuIdStrings, CanaryError> {
+pub async fn read_ecu_id_strings<T: Transport>(
+    uds: &UdsClient<T>,
+) -> Result<EcuIdStrings, CanaryError> {
     use apex_common::ecu_type::dids;
 
     let vin = read_did_optional(uds, dids::VIN).await?;
@@ -201,4 +203,3 @@ mod tests {
         assert_eq!(ids.system_supplier_id, None);
     }
 }
-

@@ -243,11 +243,11 @@ impl Transport for WifiAdapter {
 
     async fn connect(&mut self) -> Result<(), CanaryError> {
         let addr = (self.address, self.port);
-        let stream = tokio::net::TcpStream::connect(addr)
-            .await
-            .map_err(|e| CanaryError::ConnectionLost {
+        let stream = tokio::net::TcpStream::connect(addr).await.map_err(|e| {
+            CanaryError::ConnectionLost {
                 reason: format!("connect {addr:?}: {e}"),
-            })?;
+            }
+        })?;
         let _ = stream.set_nodelay(true);
         self.stream = Some(tokio::sync::Mutex::new(stream));
         self.connected = true;
@@ -291,7 +291,16 @@ impl Transport for WifiAdapter {
 
         // UDS "response pending" (NRC 0x78) is a valid intermediate response for
         // long-running operations. Keep reading until the final response arrives.
+        // Limit retries to prevent infinite loops if the ECU never sends a final response.
+        let mut pending_count = 0u32;
+        const MAX_PENDING_RETRIES: u32 = 200;
         while resp.len() >= 3 && resp[0] == 0x7F && resp[2] == 0x78 {
+            pending_count += 1;
+            if pending_count >= MAX_PENDING_RETRIES {
+                return Err(CanaryError::Timeout {
+                    timeout_ms: timeout.as_millis() as u64,
+                });
+            }
             resp = self.read_matching_response(&mut guard, timeout).await?;
         }
 

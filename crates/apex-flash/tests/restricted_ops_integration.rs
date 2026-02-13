@@ -82,7 +82,9 @@ async fn dangerous_op_happy_path_sends_expected_sequence() {
     let ecu_id = test_ecu_id(EngineFamily::B58);
     let ecu_type = EcuType::from_engine_family(ecu_id.engine_family);
     let map = ecu_type.memory_map();
-    let bl = map.bootloader_sector().expect("bootloader sector must exist");
+    let bl = map
+        .bootloader_sector()
+        .expect("bootloader sector must exist");
     let transfer_size = map.transfer_size as usize;
     let total_blocks = (bl.size as usize).div_ceil(transfer_size);
 
@@ -96,7 +98,10 @@ async fn dangerous_op_happy_path_sends_expected_sequence() {
 
     // Bootloader erase + download + write + exit.
     mock.push_ok(&[0x71, 0x01, 0xFF, 0x02]);
-    mock.push_ok(&[0x74, 0x20, (transfer_size >> 8) as u8, transfer_size as u8]);
+    // maxNumberOfBlockLength includes SID + block counter overhead (+2),
+    // matching the convention in script_successful_flash.
+    let max_block_len = transfer_size + 2;
+    mock.push_ok(&[0x74, 0x20, (max_block_len >> 8) as u8, max_block_len as u8]);
     for _ in 0..total_blocks {
         mock.push_ok(&[0x76, 0x01]);
     }
@@ -127,4 +132,3 @@ async fn dangerous_op_happy_path_sends_expected_sequence() {
     assert_eq!(reqs[4][0], 0x34);
     assert_eq!(reqs[reqs.len() - 1][0], 0x37);
 }
-

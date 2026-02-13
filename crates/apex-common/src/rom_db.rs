@@ -101,10 +101,17 @@ static ROMS: &[RomDefinition] = &[
 
 /// Lookup a ROM definition by ECU ID (engine family + HW + SW).
 pub fn lookup(ecu_id: &EcuId) -> Option<&'static RomDefinition> {
-    lookup_by_strings(ecu_id.engine_family, &ecu_id.hw_part_number, &ecu_id.sw_version)
+    lookup_by_strings(
+        ecu_id.engine_family,
+        &ecu_id.hw_part_number,
+        &ecu_id.sw_version,
+    )
 }
 
-/// Lookup a ROM definition by raw strings.
+/// Lookup a ROM definition by raw identifier strings.
+///
+/// Matches against the ROM database using the engine family, hardware part
+/// number, and software version. Returns `None` if no exact match is found.
 pub fn lookup_by_strings(
     engine_family: EngineFamily,
     hw_part_number: &str,
@@ -120,7 +127,7 @@ pub fn lookup_by_strings(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Platform};
+    use crate::Platform;
 
     #[test]
     fn unknown_rom_returns_none() {

@@ -37,6 +37,11 @@ use crate::bootloader;
 /// This is intentionally obnoxious so it can't be triggered by accident.
 pub const DANGEROUS_ACK_PHRASE: &str = "I_UNDERSTAND_THIS_CAN_BRICK_MY_ECU";
 
+/// A dangerous ECU operation that touches the bootloader sector.
+///
+/// These operations are feature-gated and require explicit runtime
+/// acknowledgement to execute. They are **not** part of the normal
+/// flash surface.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DangerousOp {
     /// Install a provided bootloader image (full sector write).
@@ -131,13 +136,20 @@ pub async fn run_dangerous_op<T: Transport>(
 
     let ecu_type = EcuType::from_engine_family(config.ecu_id.engine_family);
     let unlock_req = unlock_requirement(ecu_type);
-    if unlock_req.required && matches!(unlock_req.method, apex_common::UnlockMethod::Bench | apex_common::UnlockMethod::BenchFull) {
+    if unlock_req.required
+        && matches!(
+            unlock_req.method,
+            apex_common::UnlockMethod::Bench | apex_common::UnlockMethod::BenchFull
+        )
+    {
         // We cannot guarantee this will work on a locked ECU. This is the same
         // class of operation that commercial tools label as "bench unlock / recovery".
         // Callers must decide when it is appropriate to attempt this.
-        //
-        // Still, we force an explicit unlock_type to avoid accidental attempts.
-        let _ = &config.unlock_type;
+        tracing::warn!(
+            unlock_type = %config.unlock_type,
+            ecu_type = %ecu_type,
+            "dangerous op on bench-unlock-required ECU — caller accepted risk"
+        );
     }
 
     if let Some(cb) = progress {

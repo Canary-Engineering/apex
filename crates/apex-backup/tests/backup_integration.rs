@@ -32,9 +32,14 @@ async fn e2e_backup_then_restore_b58() {
 
     let cb2 = TestProgressCallback::new();
     let mut uds_restore = UdsClient::new(mock_restore);
-    restore_stock(&mut uds_restore, &backup, Some(UnlockType::Bench), Some(&cb2))
-        .await
-        .unwrap();
+    restore_stock(
+        &mut uds_restore,
+        &backup,
+        Some(UnlockType::Bench),
+        Some(&cb2),
+    )
+    .await
+    .unwrap();
     assert!(cb2.event_count() > 0);
 }
 

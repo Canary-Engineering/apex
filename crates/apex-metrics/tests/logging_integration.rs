@@ -34,7 +34,8 @@ fn make_channel(id: &str, did: u16) -> ChannelDefinition {
 async fn poll_once_requires_recording_state() {
     let mock = MockTransport::new();
     let uds = UdsClient::new(mock);
-    let mut session = LoggingSession::new(uds, make_config(vec!["a"]), vec![make_channel("a", 0xF401)]);
+    let mut session =
+        LoggingSession::new(uds, make_config(vec!["a"]), vec![make_channel("a", 0xF401)]);
 
     let err = session.poll_once().await.unwrap_err();
     assert!(
@@ -127,11 +128,8 @@ async fn export_csv_includes_samples() {
     mock.push_ok(&[0x62, 0xF4, 0x01, 0x00, 0x64]);
 
     let uds = UdsClient::new(mock);
-    let mut session = LoggingSession::new(
-        uds,
-        make_config(vec!["a"]),
-        vec![make_channel("a", 0xF401)],
-    );
+    let mut session =
+        LoggingSession::new(uds, make_config(vec!["a"]), vec![make_channel("a", 0xF401)]);
 
     session.start().unwrap();
     session.poll_once().await.unwrap();
@@ -140,4 +138,3 @@ async fn export_csv_includes_samples() {
     assert!(csv.starts_with("timestamp_ms,channel_id,decoded_value,unit\n"));
     assert!(csv.contains(",a,100.000,unit\n"));
 }
-

@@ -18,8 +18,8 @@ use bytes::Bytes;
 use apex_common::{
     CanaryError, EcuId, EcuType, EngineFamily, Platform, ProgressCallback, ProgressEvent,
 };
-use apex_tune_format::WriteType;
 use apex_transport::{AdapterInfo, ConnectionType, Transport};
+use apex_tune_format::WriteType;
 
 // ---------------------------------------------------------------------------
 // MockTransport
@@ -260,12 +260,7 @@ pub fn script_successful_flash_for_write(
     mock.push_ok(&[0x71, 0x01, 0xFF, 0x00]);
     // RequestDownload positive response (0x74 + length format)
     let max_block_len = transfer_size + 2; // SID + block counter
-    mock.push_ok(&[
-        0x74,
-        0x20,
-        (max_block_len >> 8) as u8,
-        max_block_len as u8,
-    ]);
+    mock.push_ok(&[0x74, 0x20, (max_block_len >> 8) as u8, max_block_len as u8]);
     // TransferData blocks
     for _ in 0..total_blocks {
         mock.push_ok(&[0x76, 0x01]);
@@ -314,12 +309,7 @@ pub fn script_successful_flash_resume_for_write(
     // NO erase routine response — erase is skipped on resume
     // RequestDownload positive response
     let max_block_len = transfer_size + 2;
-    mock.push_ok(&[
-        0x74,
-        0x20,
-        (max_block_len >> 8) as u8,
-        max_block_len as u8,
-    ]);
+    mock.push_ok(&[0x74, 0x20, (max_block_len >> 8) as u8, max_block_len as u8]);
     // TransferData blocks
     for _ in 0..total_blocks {
         mock.push_ok(&[0x76, 0x01]);
@@ -423,12 +413,7 @@ pub fn script_successful_backup(mock: &MockTransport, engine_family: EngineFamil
 
     // RequestUpload positive response
     let max_block_len = transfer_size + 2; // SID + block counter
-    mock.push_ok(&[
-        0x75,
-        0x20,
-        (max_block_len >> 8) as u8,
-        max_block_len as u8,
-    ]);
+    mock.push_ok(&[0x75, 0x20, (max_block_len >> 8) as u8, max_block_len as u8]);
     // TransferData blocks (read) — each returns block counter + data
     for _ in 0..total_blocks {
         let mut resp = vec![0x76, 0x01];

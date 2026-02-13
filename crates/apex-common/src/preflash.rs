@@ -169,11 +169,45 @@ pub fn default_conditions() -> Vec<PreFlashCondition> {
     ]
 }
 
+/// All 12 pre-flash condition IDs that must be present for a complete check.
+const ALL_CONDITION_IDS: [PreFlashConditionId; 12] = [
+    PreFlashConditionId::IgnitionOn,
+    PreFlashConditionId::AirplaneMode,
+    PreFlashConditionId::HeadlightsOff,
+    PreFlashConditionId::ClimateControlOff,
+    PreFlashConditionId::BatteryVoltage,
+    PreFlashConditionId::BatteryCharger,
+    PreFlashConditionId::EngineOff,
+    PreFlashConditionId::BackupExists,
+    PreFlashConditionId::Jb4Map0,
+    PreFlashConditionId::NoThirdPartyCorruption,
+    PreFlashConditionId::EcuCommunication,
+    PreFlashConditionId::TuneValidated,
+];
+
 /// Validate pre-flash conditions and return the result.
+///
+/// If the provided list is incomplete (does not contain all 12 condition IDs),
+/// the missing conditions are treated as unmet and included in the result
+/// with `met = false`. This prevents callers from accidentally passing an
+/// empty or partial list and getting a vacuously-true result.
 pub fn validate_preflash(conditions: &[PreFlashCondition]) -> PreFlashCheckResult {
-    let all_met = conditions.iter().all(|c| c.met);
+    let mut full: Vec<PreFlashCondition> = conditions.to_vec();
+
+    // Fill in any missing condition IDs as unmet.
+    for &required_id in &ALL_CONDITION_IDS {
+        if !full.iter().any(|c| c.id == required_id) {
+            full.push(PreFlashCondition {
+                id: required_id,
+                met: false,
+                description: format!("{required_id} — not provided by caller"),
+            });
+        }
+    }
+
+    let all_met = full.iter().all(|c| c.met);
     PreFlashCheckResult {
-        conditions: conditions.to_vec(),
+        conditions: full,
         all_met,
     }
 }
@@ -219,6 +253,32 @@ mod tests {
         assert_eq!(result.failed_conditions().len(), 2);
         let summary = result.failure_summary().unwrap();
         assert!(summary.contains("Flash condition(s) not met"));
+    }
+
+    #[test]
+    fn validate_empty_conditions_are_not_vacuously_true() {
+        let result = validate_preflash(&[]);
+        assert!(
+            !result.all_met,
+            "empty conditions should not pass validation"
+        );
+        assert_eq!(
+            result.conditions.len(),
+            12,
+            "should fill in all 12 conditions"
+        );
+    }
+
+    #[test]
+    fn validate_partial_conditions_fills_missing() {
+        let partial = vec![PreFlashCondition {
+            id: PreFlashConditionId::IgnitionOn,
+            met: true,
+            description: "Ignition on".into(),
+        }];
+        let result = validate_preflash(&partial);
+        assert!(!result.all_met, "partial conditions should fail");
+        assert_eq!(result.conditions.len(), 12);
     }
 
     #[test]

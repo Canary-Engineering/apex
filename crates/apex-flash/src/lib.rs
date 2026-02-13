@@ -37,8 +37,8 @@ use apex_tune_format::WriteType;
 use apex_uds::security_access::SecurityLevel;
 use apex_uds::{keys, session::DiagnosticSession};
 use std::path::PathBuf;
-use std::time::{SystemTime, UNIX_EPOCH};
 use std::time::Instant;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Configuration for a flash operation.
 #[derive(Debug, Clone)]
@@ -336,7 +336,10 @@ pub async fn flash_ecu<T: Transport>(
         } else {
             // Bench-unlock-required ECUs should not proceed without an explicit unlock-state
             // decision from the caller.
-            if matches!(unlock_req.method, UnlockMethod::Bench | UnlockMethod::BenchFull) {
+            if matches!(
+                unlock_req.method,
+                UnlockMethod::Bench | UnlockMethod::BenchFull
+            ) {
                 return Err(CanaryError::FlashWriteRejected {
                     reason: format!(
                         "unlock state not provided; required for {ecu_type}: {}",
@@ -381,8 +384,7 @@ pub async fn flash_ecu<T: Transport>(
                     "Resuming interrupted flash (erase already completed, \
                      re-transferring all blocks from block 0; \
                      previous progress: {}/{} blocks).",
-                    point.session.last_written_block,
-                    point.session.total_blocks
+                    point.session.last_written_block, point.session.total_blocks
                 ));
             } else if recovery::is_interrupted(&point) {
                 warnings.push("Retry a failed map flash".into());
@@ -395,13 +397,7 @@ pub async fn flash_ecu<T: Transport>(
             0,
             "Saving Recovery Point",
         );
-        update_recovery_point(
-            config,
-            session::FlashPhase::Setup,
-            0,
-            0,
-            expected_checksum,
-        )?;
+        update_recovery_point(config, session::FlashPhase::Setup, 0, 0, expected_checksum)?;
     }
 
     emit_progress(
@@ -430,13 +426,7 @@ pub async fn flash_ecu<T: Transport>(
     uds.enter_session(DiagnosticSession::Programming).await?;
 
     // -- Phase 2: Security access --
-    emit_progress(
-        progress,
-        ProgressPhase::Connecting,
-        0,
-        0,
-        "Accessing DME",
-    );
+    emit_progress(progress, ProgressPhase::Connecting, 0, 0, "Accessing DME");
     let key_derivation = key_derivation_for(config.ecu_id.engine_family);
     uds.security_access(SecurityLevel::Programming, key_derivation.as_ref())
         .await?;
@@ -451,14 +441,14 @@ pub async fn flash_ecu<T: Transport>(
 
     // -- Phase 3: Erase target sector(s) (if ECU requires and not resuming) --
     if map.erase_required && !skip_erase {
-        update_recovery_point(config, session::FlashPhase::Erasing, 0, 0, 0)?;
-        emit_progress(
-            progress,
-            ProgressPhase::Erasing,
+        update_recovery_point(
+            config,
+            session::FlashPhase::Erasing,
             0,
             0,
-            "Flashing the ECU.",
-        );
+            expected_checksum,
+        )?;
+        emit_progress(progress, ProgressPhase::Erasing, 0, 0, "Flashing the ECU.");
         let erase_params = vec![
             (plan.start >> 24) as u8,
             (plan.start >> 16) as u8,
@@ -474,21 +464,15 @@ pub async fn flash_ecu<T: Transport>(
         // while the ECU is still erasing flash.
         let prev_timeout = uds.timeout();
         uds.set_timeout(std::time::Duration::from_secs(120));
-        let erase_res =
-            uds.start_routine(apex_common::ecu_type::routines::ERASE_MEMORY, &erase_params)
-                .await;
+        let erase_res = uds
+            .start_routine(apex_common::ecu_type::routines::ERASE_MEMORY, &erase_params)
+            .await;
         uds.set_timeout(prev_timeout);
         erase_res?;
     }
 
     // -- Phase 5: Request download --
-    emit_progress(
-        progress,
-        ProgressPhase::Writing,
-        0,
-        0,
-        "Flashing the ECU.",
-    );
+    emit_progress(progress, ProgressPhase::Writing, 0, 0, "Flashing the ECU.");
     let ecu_max_payload = uds.request_download(plan.start, plan.size, 0x00).await?;
 
     // -- Phase 6: Transfer data blocks (with retry) --
@@ -552,7 +536,9 @@ pub async fn flash_ecu<T: Transport>(
 
         // Keep the diagnostic session alive during long transfers.
         if last_keepalive.elapsed() >= std::time::Duration::from_secs(2) {
-            let _ = uds.tester_present_silent().await;
+            if let Err(e) = uds.tester_present_silent().await {
+                tracing::warn!("tester_present keepalive failed: {e}");
+            }
             last_keepalive = Instant::now();
         }
 
@@ -626,7 +612,13 @@ pub async fn flash_ecu<T: Transport>(
 
     // -- Phase 8: ECU reset (optional) --
     if config.reset_after_flash {
-        emit_progress(progress, ProgressPhase::Resetting, 0, 0, "Restarting the ECU...");
+        emit_progress(
+            progress,
+            ProgressPhase::Resetting,
+            0,
+            0,
+            "Restarting the ECU...",
+        );
         uds.ecu_reset(apex_uds::session::ResetType::HardReset)
             .await?;
     }
@@ -644,7 +636,9 @@ pub async fn flash_ecu<T: Transport>(
 
     if let Some(base_dir) = config.recovery_base_dir.as_deref() {
         let recovery_ecu_id = make_recovery_ecu_id(config);
-        let _ = recovery::clear_recovery_point(base_dir, &recovery_ecu_id);
+        if let Err(e) = recovery::clear_recovery_point(base_dir, &recovery_ecu_id) {
+            tracing::warn!("failed to clear recovery point: {e}");
+        }
     }
 
     Ok(FlashResult {
@@ -740,20 +734,20 @@ mod tests {
     async fn flash_rejects_without_backup() {
         let mock = MockTransport::new();
         let mut uds = UdsClient::new(mock);
-	        let config = FlashConfig {
-	            ecu_id: test_ecu_id(EngineFamily::B58),
-	            tune_data: test_calibration_data(EngineFamily::B58, 0x00),
-	            backup_verified: false,
-	            options: vec![],
-	            write_type: apex_tune_format::WriteType::Map,
-	            reset_after_flash: false,
-	            verify_after_flash: false,
-	            max_retries: 1,
-	            force_sw_version: None,
-                allow_unknown_rom: false,
-	            preflash_conditions: None,
-	            unlock_type: None,
-	            recovery_base_dir: None,
+        let config = FlashConfig {
+            ecu_id: test_ecu_id(EngineFamily::B58),
+            tune_data: test_calibration_data(EngineFamily::B58, 0x00),
+            backup_verified: false,
+            options: vec![],
+            write_type: apex_tune_format::WriteType::Map,
+            reset_after_flash: false,
+            verify_after_flash: false,
+            max_retries: 1,
+            force_sw_version: None,
+            allow_unknown_rom: false,
+            preflash_conditions: None,
+            unlock_type: None,
+            recovery_base_dir: None,
             recovery_ecu_id: None,
         };
         let err = flash_ecu(&mut uds, &config, None).await.unwrap_err();
@@ -765,20 +759,20 @@ mod tests {
     async fn flash_rejects_wrong_tune_size() {
         let mock = MockTransport::new();
         let mut uds = UdsClient::new(mock);
-	        let config = FlashConfig {
-	            ecu_id: test_ecu_id(EngineFamily::B58),
-	            tune_data: vec![0u8; 100], // wrong size
-	            backup_verified: true,
-	            options: vec![],
-	            write_type: apex_tune_format::WriteType::Map,
-	            reset_after_flash: false,
-	            verify_after_flash: false,
-	            max_retries: 1,
-	            force_sw_version: None,
-                allow_unknown_rom: false,
-	            preflash_conditions: None,
-	            unlock_type: None,
-	            recovery_base_dir: None,
+        let config = FlashConfig {
+            ecu_id: test_ecu_id(EngineFamily::B58),
+            tune_data: vec![0u8; 100], // wrong size
+            backup_verified: true,
+            options: vec![],
+            write_type: apex_tune_format::WriteType::Map,
+            reset_after_flash: false,
+            verify_after_flash: false,
+            max_retries: 1,
+            force_sw_version: None,
+            allow_unknown_rom: false,
+            preflash_conditions: None,
+            unlock_type: None,
+            recovery_base_dir: None,
             recovery_ecu_id: None,
         };
         let err = flash_ecu(&mut uds, &config, None).await.unwrap_err();
@@ -793,20 +787,20 @@ mod tests {
     async fn flash_rejects_full_write_with_map_sized_data() {
         let mock = MockTransport::new();
         let mut uds = UdsClient::new(mock);
-	        let config = FlashConfig {
-	            ecu_id: test_ecu_id(EngineFamily::B58),
-	            tune_data: test_calibration_data(EngineFamily::B58, 0x00),
-	            backup_verified: true,
-	            options: vec![],
-	            write_type: apex_tune_format::WriteType::Full,
-	            reset_after_flash: false,
-	            verify_after_flash: false,
-	            max_retries: 1,
-	            force_sw_version: None,
-                allow_unknown_rom: false,
-	            preflash_conditions: None,
-	            unlock_type: None,
-	            recovery_base_dir: None,
+        let config = FlashConfig {
+            ecu_id: test_ecu_id(EngineFamily::B58),
+            tune_data: test_calibration_data(EngineFamily::B58, 0x00),
+            backup_verified: true,
+            options: vec![],
+            write_type: apex_tune_format::WriteType::Full,
+            reset_after_flash: false,
+            verify_after_flash: false,
+            max_retries: 1,
+            force_sw_version: None,
+            allow_unknown_rom: false,
+            preflash_conditions: None,
+            unlock_type: None,
+            recovery_base_dir: None,
             recovery_ecu_id: None,
         };
         let err = flash_ecu(&mut uds, &config, None).await.unwrap_err();
@@ -825,20 +819,20 @@ mod tests {
         let cb = TestProgressCallback::new();
         let mut uds = UdsClient::new(mock.clone());
         let cal = test_calibration_data(EngineFamily::B58, 0xAA);
-	        let config = FlashConfig {
-	            ecu_id: test_ecu_id(EngineFamily::B58),
-	            tune_data: cal.clone(),
-	            backup_verified: true,
-	            options: vec![],
-	            write_type: apex_tune_format::WriteType::Map,
-	            reset_after_flash: false,
-	            verify_after_flash: false,
-	            max_retries: 1,
-	            force_sw_version: None,
-                allow_unknown_rom: false,
-	            preflash_conditions: None,
-	            unlock_type: Some(UnlockType::Bench),
-	            recovery_base_dir: None,
+        let config = FlashConfig {
+            ecu_id: test_ecu_id(EngineFamily::B58),
+            tune_data: cal.clone(),
+            backup_verified: true,
+            options: vec![],
+            write_type: apex_tune_format::WriteType::Map,
+            reset_after_flash: false,
+            verify_after_flash: false,
+            max_retries: 1,
+            force_sw_version: None,
+            allow_unknown_rom: false,
+            preflash_conditions: None,
+            unlock_type: Some(UnlockType::Bench),
+            recovery_base_dir: None,
             recovery_ecu_id: None,
         };
         let result = flash_ecu(&mut uds, &config, Some(&cb)).await.unwrap();
@@ -873,20 +867,20 @@ mod tests {
 
         let mut uds = UdsClient::new(mock.clone());
         let cal = test_calibration_data(EngineFamily::N54, 0xBB);
-	        let config = FlashConfig {
-	            ecu_id: test_ecu_id(EngineFamily::N54),
-	            tune_data: cal,
-	            backup_verified: true,
-	            options: vec![],
-	            write_type: apex_tune_format::WriteType::Map,
-	            reset_after_flash: false,
-	            verify_after_flash: false,
-	            max_retries: 1,
-	            force_sw_version: None,
-                allow_unknown_rom: false,
-	            preflash_conditions: None,
-	            unlock_type: None,
-	            recovery_base_dir: None,
+        let config = FlashConfig {
+            ecu_id: test_ecu_id(EngineFamily::N54),
+            tune_data: cal,
+            backup_verified: true,
+            options: vec![],
+            write_type: apex_tune_format::WriteType::Map,
+            reset_after_flash: false,
+            verify_after_flash: false,
+            max_retries: 1,
+            force_sw_version: None,
+            allow_unknown_rom: false,
+            preflash_conditions: None,
+            unlock_type: None,
+            recovery_base_dir: None,
             recovery_ecu_id: None,
         };
         let result = flash_ecu(&mut uds, &config, None).await.unwrap();
@@ -900,20 +894,20 @@ mod tests {
 
         let mut uds = UdsClient::new(mock.clone());
         let cal = test_calibration_data(EngineFamily::N55, 0xCC);
-	        let config = FlashConfig {
-	            ecu_id: test_ecu_id(EngineFamily::N55),
-	            tune_data: cal,
-	            backup_verified: true,
-	            options: vec![],
-	            write_type: apex_tune_format::WriteType::Map,
-	            reset_after_flash: false,
-	            verify_after_flash: false,
-	            max_retries: 1,
-	            force_sw_version: None,
-                allow_unknown_rom: false,
-	            preflash_conditions: None,
-	            unlock_type: None,
-	            recovery_base_dir: None,
+        let config = FlashConfig {
+            ecu_id: test_ecu_id(EngineFamily::N55),
+            tune_data: cal,
+            backup_verified: true,
+            options: vec![],
+            write_type: apex_tune_format::WriteType::Map,
+            reset_after_flash: false,
+            verify_after_flash: false,
+            max_retries: 1,
+            force_sw_version: None,
+            allow_unknown_rom: false,
+            preflash_conditions: None,
+            unlock_type: None,
+            recovery_base_dir: None,
             recovery_ecu_id: None,
         };
         let result = flash_ecu(&mut uds, &config, None).await.unwrap();
@@ -927,20 +921,20 @@ mod tests {
 
         let mut uds = UdsClient::new(mock.clone());
         let cal = test_calibration_data(EngineFamily::S58, 0xDD);
-	        let config = FlashConfig {
-	            ecu_id: test_ecu_id(EngineFamily::S58),
-	            tune_data: cal,
-	            backup_verified: true,
-	            options: vec![],
-	            write_type: apex_tune_format::WriteType::Map,
-	            reset_after_flash: false,
-	            verify_after_flash: false,
-	            max_retries: 1,
-	            force_sw_version: None,
-                allow_unknown_rom: false,
-	            preflash_conditions: None,
-	            unlock_type: Some(UnlockType::Bench),
-	            recovery_base_dir: None,
+        let config = FlashConfig {
+            ecu_id: test_ecu_id(EngineFamily::S58),
+            tune_data: cal,
+            backup_verified: true,
+            options: vec![],
+            write_type: apex_tune_format::WriteType::Map,
+            reset_after_flash: false,
+            verify_after_flash: false,
+            max_retries: 1,
+            force_sw_version: None,
+            allow_unknown_rom: false,
+            preflash_conditions: None,
+            unlock_type: Some(UnlockType::Bench),
+            recovery_base_dir: None,
             recovery_ecu_id: None,
         };
         let result = flash_ecu(&mut uds, &config, None).await.unwrap();
@@ -949,8 +943,8 @@ mod tests {
 
     #[tokio::test]
     async fn flash_resume_skips_erase_on_interrupted_write() {
-        use tempfile::TempDir;
         use apex_test_utils::{script_successful_flash_resume, uds_trace_steps};
+        use tempfile::TempDir;
 
         let tmp = TempDir::new().unwrap();
 
@@ -1092,20 +1086,20 @@ mod tests {
 
         let mut uds = UdsClient::new(mock);
         let cal = test_calibration_data(EngineFamily::B58, 0x00);
-	        let config = FlashConfig {
-	            ecu_id: test_ecu_id(EngineFamily::B58),
-	            tune_data: cal,
-	            backup_verified: true,
-	            options: vec![options::FlashOption::VmaxRemoval { enabled: true }],
-	            write_type: apex_tune_format::WriteType::Map,
-	            reset_after_flash: false,
-	            verify_after_flash: false,
-	            max_retries: 1,
-	            force_sw_version: None,
-                allow_unknown_rom: false,
-	            preflash_conditions: None,
-	            unlock_type: Some(UnlockType::Bench),
-	            recovery_base_dir: None,
+        let config = FlashConfig {
+            ecu_id: test_ecu_id(EngineFamily::B58),
+            tune_data: cal,
+            backup_verified: true,
+            options: vec![options::FlashOption::VmaxRemoval { enabled: true }],
+            write_type: apex_tune_format::WriteType::Map,
+            reset_after_flash: false,
+            verify_after_flash: false,
+            max_retries: 1,
+            force_sw_version: None,
+            allow_unknown_rom: false,
+            preflash_conditions: None,
+            unlock_type: Some(UnlockType::Bench),
+            recovery_base_dir: None,
             recovery_ecu_id: None,
         };
         // Options are applied AFTER session+security, so we need to get past those
@@ -1125,20 +1119,20 @@ mod tests {
 
         let mut uds = UdsClient::new(mock);
         let cal = test_calibration_data(EngineFamily::B58, 0x00);
-	        let config = FlashConfig {
-	            ecu_id: test_ecu_id(EngineFamily::B58),
-	            tune_data: cal,
-	            backup_verified: true,
-	            options: vec![],
-	            write_type: apex_tune_format::WriteType::Map,
-	            reset_after_flash: false,
-	            verify_after_flash: false,
-	            max_retries: 1,
-	            force_sw_version: None,
-                allow_unknown_rom: false,
-	            preflash_conditions: None,
-	            unlock_type: Some(UnlockType::Bench),
-	            recovery_base_dir: None,
+        let config = FlashConfig {
+            ecu_id: test_ecu_id(EngineFamily::B58),
+            tune_data: cal,
+            backup_verified: true,
+            options: vec![],
+            write_type: apex_tune_format::WriteType::Map,
+            reset_after_flash: false,
+            verify_after_flash: false,
+            max_retries: 1,
+            force_sw_version: None,
+            allow_unknown_rom: false,
+            preflash_conditions: None,
+            unlock_type: Some(UnlockType::Bench),
+            recovery_base_dir: None,
             recovery_ecu_id: None,
         };
         let err = flash_ecu(&mut uds, &config, None).await.unwrap_err();

@@ -10,7 +10,7 @@
   - detects UDS negative responses (`0x7F <SID> <NRC>`) and returns `CanaryError::UdsNegativeResponse`
 - Higher-level helpers build correctly-framed requests for common services.
 
-Important: NRC `0x78` "response pending" handling is not implemented in `UdsClient` itself. Some transports may implement it (see `TRANSPORT.md`).
+NRC `0x78` "response pending" is handled at **two layers**: (1) transport adapters (WiFi, ENET, FTDI) handle it internally in `send_receive`, and (2) `UdsClient::send_request` catches any 0x78 that leaks through and polls `transport.receive()` with ISO 14229 P2* timeouts (5 s × 100 retries max). See `TRANSPORT.md` for details.
 
 ## Sessions
 
@@ -54,7 +54,7 @@ Choices:
 - TransferExit:
   - `[0x37]`
 
-Block counters are caller-controlled. Higher-level flows in `apex-flash` and `apex-backup` use 1-based counters and wrap every 255 blocks.
+Block counters are caller-controlled. Higher-level flows in `apex-flash` and `apex-backup` use 1-based counters that wrap modulo 256 (counter goes 1, 2, ..., 255, 0, 1, ...) per ISO 14229.
 
 ## Data Identifiers (0x22 / 0x2E)
 

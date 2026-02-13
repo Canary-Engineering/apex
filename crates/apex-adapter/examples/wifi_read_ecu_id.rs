@@ -77,11 +77,7 @@ fn format_bytes(data: &[u8]) -> String {
     format!("{:02X?}", data)
 }
 
-async fn try_read_did(
-    adapter: &WifiAdapter,
-    did: u16,
-    timeout: Duration,
-) -> Option<Vec<u8>> {
+async fn try_read_did(adapter: &WifiAdapter, did: u16, timeout: Duration) -> Option<Vec<u8>> {
     let req = [0x22u8, (did >> 8) as u8, did as u8];
     let resp = adapter
         .send_receive(&Bytes::copy_from_slice(&req), timeout)
@@ -175,7 +171,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             std::process::exit(1);
         };
 
-        println!("Found VIN responder at dst=0x{dst:02X} vin={}", String::from_utf8_lossy(&vin));
+        println!(
+            "Found VIN responder at dst=0x{dst:02X} vin={}",
+            String::from_utf8_lossy(&vin)
+        );
         dst
     };
 
@@ -204,7 +203,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     println!("\nPaste these 3 things into Cursor:");
-    println!("hw_part_number = <use SPARE_PART_NUMBER (F187) if present; otherwise HW_VERSION (F191)>");
+    println!(
+        "hw_part_number = <use SPARE_PART_NUMBER (F187) if present; otherwise HW_VERSION (F191)>"
+    );
     println!("sw_version = <SW_VERSION (F189)>");
     println!("Transport: WiFi adapter -> {ip}:{port} (HSFZ), src=0x{src:02X}, dst=0x{dst:02X}");
 

@@ -99,6 +99,19 @@ pub async fn create_backup<T: Transport>(
 
     uds.request_transfer_exit().await?;
 
+    // Verify that we received the expected amount of data.
+    let expected_size = cal.size as usize;
+    if data.len() != expected_size {
+        return Err(CanaryError::BackupReadFailed {
+            address: cal.start,
+            reason: format!(
+                "backup incomplete: expected {} bytes, received {} bytes",
+                expected_size,
+                data.len()
+            ),
+        });
+    }
+
     let checksum = apex_tune_format::crc32(&data);
 
     if let Some(cb) = progress {

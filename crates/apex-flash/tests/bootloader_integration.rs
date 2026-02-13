@@ -9,7 +9,9 @@ async fn read_bootloader_happy_path() {
     let ecu_id = test_ecu_id(EngineFamily::B58);
     let ecu_type = EcuType::from_engine_family(ecu_id.engine_family);
     let map = ecu_type.memory_map();
-    let bl = map.bootloader_sector().expect("bootloader sector must exist");
+    let bl = map
+        .bootloader_sector()
+        .expect("bootloader sector must exist");
     let transfer_size = map.transfer_size as usize;
     let total_blocks = (bl.size as usize).div_ceil(transfer_size);
 
@@ -17,12 +19,7 @@ async fn read_bootloader_happy_path() {
 
     // RequestUpload positive response.
     let max_block_len = transfer_size + 2; // SID + block counter
-    mock.push_ok(&[
-        0x75,
-        0x20,
-        (max_block_len >> 8) as u8,
-        max_block_len as u8,
-    ]);
+    mock.push_ok(&[0x75, 0x20, (max_block_len >> 8) as u8, max_block_len as u8]);
 
     // TransferData read blocks: [0x76, ctr, data...]
     for i in 0..total_blocks {
@@ -37,7 +34,9 @@ async fn read_bootloader_happy_path() {
     mock.push_ok(&[0x77]);
 
     let uds = UdsClient::new(mock.clone());
-    let data = bootloader::read_bootloader(&uds, &ecu_id, None).await.unwrap();
+    let data = bootloader::read_bootloader(&uds, &ecu_id, None)
+        .await
+        .unwrap();
 
     assert_eq!(data.len() as u32, bl.size);
     assert_eq!(data[0], 0xAB);
@@ -72,18 +71,15 @@ async fn validate_bootloader_returns_crc32_of_read_data() {
     let ecu_id = test_ecu_id(EngineFamily::B58);
     let ecu_type = EcuType::from_engine_family(ecu_id.engine_family);
     let map = ecu_type.memory_map();
-    let bl = map.bootloader_sector().expect("bootloader sector must exist");
+    let bl = map
+        .bootloader_sector()
+        .expect("bootloader sector must exist");
     let transfer_size = map.transfer_size as usize;
     let total_blocks = (bl.size as usize).div_ceil(transfer_size);
 
     let mock = MockTransport::new();
     let max_block_len = transfer_size + 2; // SID + block counter
-    mock.push_ok(&[
-        0x75,
-        0x20,
-        (max_block_len >> 8) as u8,
-        max_block_len as u8,
-    ]);
+    mock.push_ok(&[0x75, 0x20, (max_block_len >> 8) as u8, max_block_len as u8]);
     for i in 0..total_blocks {
         // ISO 14229: block counter starts at 1, wraps 0xFF → 0x00.
         let block_counter = ((i + 1) % 256) as u8;
@@ -94,7 +90,9 @@ async fn validate_bootloader_returns_crc32_of_read_data() {
     mock.push_ok(&[0x77]);
 
     let uds = UdsClient::new(mock);
-    let crc = bootloader::validate_bootloader(&uds, &ecu_id, None).await.unwrap();
+    let crc = bootloader::validate_bootloader(&uds, &ecu_id, None)
+        .await
+        .unwrap();
 
     let expected = apex_tune_format::crc32(&vec![0xCD; bl.size as usize]);
     assert_eq!(crc, expected);
@@ -123,7 +121,9 @@ mod write_tests {
         let ecu_id = test_ecu_id(EngineFamily::B58);
         let ecu_type = EcuType::from_engine_family(ecu_id.engine_family);
         let map = ecu_type.memory_map();
-        let bl = map.bootloader_sector().expect("bootloader sector must exist");
+        let bl = map
+            .bootloader_sector()
+            .expect("bootloader sector must exist");
         let transfer_size = map.transfer_size as usize;
         let total_blocks = (bl.size as usize).div_ceil(transfer_size);
 
@@ -134,12 +134,7 @@ mod write_tests {
         mock.push_ok(&[0x71, 0x01, 0xFF, 0x02]);
         // RequestDownload ok.
         let max_block_len = transfer_size + 2; // SID + block counter
-        mock.push_ok(&[
-            0x74,
-            0x20,
-            (max_block_len >> 8) as u8,
-            max_block_len as u8,
-        ]);
+        mock.push_ok(&[0x74, 0x20, (max_block_len >> 8) as u8, max_block_len as u8]);
         // TransferData blocks ok.
         for _ in 0..total_blocks {
             mock.push_ok(&[0x76, 0x01]);

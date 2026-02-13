@@ -188,8 +188,9 @@ impl<T: Transport> LoggingSession<T> {
 
                     batch.push(sample);
                 }
-                Err(_) => {
-                    // Channel read failed — skip this channel for this poll
+                Err(e) => {
+                    // Channel read failed — skip this channel for this poll tick.
+                    tracing::debug!(channel = %ch.id, error = %e, "channel read failed, skipping");
                     continue;
                 }
             }

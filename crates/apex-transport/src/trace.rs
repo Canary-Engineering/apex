@@ -21,6 +21,7 @@ pub struct TraceConfig {
 }
 
 impl TraceConfig {
+    /// Create a new trace configuration with the given log file path.
     pub fn new(path: impl Into<PathBuf>) -> Self {
         Self { path: path.into() }
     }
@@ -100,11 +101,8 @@ impl<T: Transport> TracedTransport<T> {
     async fn log_tx(&self, bytes: &[u8], timeout: Duration) -> Result<(), CanaryError> {
         let ts = Self::now_ms();
         let hex = Self::hex_upper(bytes);
-        self.log_line(&format!(
-            "{ts} tx {hex} timeout_ms={}",
-            timeout.as_millis()
-        ))
-        .await
+        self.log_line(&format!("{ts} tx {hex} timeout_ms={}", timeout.as_millis()))
+            .await
     }
 
     async fn log_rx(&self, bytes: &[u8]) -> Result<(), CanaryError> {
@@ -136,7 +134,9 @@ impl<T: Transport> Transport for TracedTransport<T> {
         let res = self.inner.connect().await;
         match &res {
             Ok(()) => {
-                let _ = self.log_line(&format!("{} connect ok", Self::now_ms())).await;
+                let _ = self
+                    .log_line(&format!("{} connect ok", Self::now_ms()))
+                    .await;
             }
             Err(e) => {
                 let _ = self
@@ -181,7 +181,9 @@ impl<T: Transport> Transport for TracedTransport<T> {
     }
 
     async fn send(&self, request: &Bytes) -> Result<(), CanaryError> {
-        let _ = self.log_tx(request.as_ref(), Duration::from_millis(0)).await;
+        let _ = self
+            .log_tx(request.as_ref(), Duration::from_millis(0))
+            .await;
         let res = self.inner.send(request).await;
         if let Err(e) = &res {
             let _ = self.log_err(&format!("send: {e}")).await;
@@ -272,7 +274,10 @@ mod tests {
         t.connect().await.unwrap();
 
         let req = Bytes::from_static(b"\x10\x02");
-        let resp = t.send_receive(&req, Duration::from_millis(50)).await.unwrap();
+        let resp = t
+            .send_receive(&req, Duration::from_millis(50))
+            .await
+            .unwrap();
         assert_eq!(resp.as_ref(), b"\xAA\x10\x02");
 
         t.disconnect().await.unwrap();
@@ -285,4 +290,3 @@ mod tests {
         let _ = tokio::fs::remove_file(&path).await;
     }
 }
-

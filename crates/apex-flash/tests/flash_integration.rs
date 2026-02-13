@@ -4,8 +4,7 @@ use apex_common::{EngineFamily, UnlockType};
 use apex_flash::{flash_ecu, FlashConfig};
 use apex_test_utils::{
     expected_flash_trace, script_successful_flash, script_successful_flash_for_write,
-    test_calibration_data, test_ecu_id, uds_trace_steps, MockTransport,
-    TestProgressCallback,
+    test_calibration_data, test_ecu_id, uds_trace_steps, MockTransport, TestProgressCallback,
 };
 use apex_uds::UdsClient;
 
@@ -213,11 +212,7 @@ async fn e2e_flash_all_engine_families() {
 #[tokio::test]
 async fn e2e_trace_parity_map_flow() {
     let mock = MockTransport::new();
-    script_successful_flash_for_write(
-        &mock,
-        EngineFamily::B58,
-        apex_tune_format::WriteType::Map,
-    );
+    script_successful_flash_for_write(&mock, EngineFamily::B58, apex_tune_format::WriteType::Map);
 
     let mut uds = UdsClient::new(mock.clone());
     let cal = test_calibration_data(EngineFamily::B58, 0x5A);
@@ -240,22 +235,14 @@ async fn e2e_trace_parity_map_flow() {
     flash_ecu(&mut uds, &config, None).await.unwrap();
 
     let actual = uds_trace_steps(&mock.requests());
-    let expected = expected_flash_trace(
-        EngineFamily::B58,
-        apex_tune_format::WriteType::Map,
-        false,
-    );
+    let expected = expected_flash_trace(EngineFamily::B58, apex_tune_format::WriteType::Map, false);
     assert_eq!(actual, expected, "map flow UDS sequence mismatch");
 }
 
 #[tokio::test]
 async fn e2e_trace_parity_full_flow() {
     let mock = MockTransport::new();
-    script_successful_flash_for_write(
-        &mock,
-        EngineFamily::B58,
-        apex_tune_format::WriteType::Full,
-    );
+    script_successful_flash_for_write(&mock, EngineFamily::B58, apex_tune_format::WriteType::Full);
 
     let ecu_type = apex_common::EcuType::from_engine_family(EngineFamily::B58);
     let map = ecu_type.memory_map();
@@ -283,11 +270,8 @@ async fn e2e_trace_parity_full_flow() {
     flash_ecu(&mut uds, &config, None).await.unwrap();
 
     let actual = uds_trace_steps(&mock.requests());
-    let expected = expected_flash_trace(
-        EngineFamily::B58,
-        apex_tune_format::WriteType::Full,
-        false,
-    );
+    let expected =
+        expected_flash_trace(EngineFamily::B58, apex_tune_format::WriteType::Full, false);
     assert_eq!(actual, expected, "full flow UDS sequence mismatch");
 }
 

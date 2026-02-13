@@ -37,7 +37,7 @@ pub enum CodingStatus {
     Success,
     /// Coding data was missing — no coding to write.
     NoData,
-    /// Coding write failed.
+    /// Coding write failed (reserved for ECU-side rejection handling).
     Failed,
 }
 

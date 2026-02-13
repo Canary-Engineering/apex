@@ -11,8 +11,8 @@ use bytes::Bytes;
 
 #[cfg(feature = "serial")]
 use crate::isotp::{
-    encode_consecutive_frame, encode_first_frame, encode_single_frame, pack_kdcan_frame,
-    flow_control_frame, parse_response_frame,
+    encode_consecutive_frame, encode_first_frame, encode_single_frame, flow_control_frame,
+    pack_kdcan_frame, parse_response_frame,
 };
 
 #[cfg(feature = "serial")]
@@ -195,8 +195,8 @@ impl FtdiAdapter {
             return Ok(());
         }
 
-        let (first, mut rest) =
-            encode_first_frame(pdu).ok_or_else(|| CanaryError::Internal("first frame encode".into()))?;
+        let (first, mut rest) = encode_first_frame(pdu)
+            .ok_or_else(|| CanaryError::Internal("first frame encode".into()))?;
         Self::write_can_frame(port, CAN_ID_REQUEST, &first).await?;
 
         // Read FlowControl (ISO-TP): 0x30 FS BS STmin.

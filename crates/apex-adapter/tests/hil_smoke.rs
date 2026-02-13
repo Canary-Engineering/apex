@@ -138,4 +138,3 @@ async fn hil_backup_calibration_area_read_only() {
     assert_eq!(backup.size as usize, backup.data.len());
     assert_eq!(backup.checksum, apex_tune_format::crc32(&backup.data));
 }
-

@@ -643,16 +643,18 @@ impl std::fmt::Display for SignatureVerifyResult {
 
 /// Verify an RSA signature over calibration data.
 ///
-/// This implements a basic RSA PKCS#1 v1.5 verification. For OTS maps,
-/// the signature is verified against the calibration data's SHA-256 hash.
+/// Stub for RSA PKCS#1 v1.5 signature verification (not yet implemented).
 ///
-/// # Current Implementation
+/// When fully implemented, this would verify OTS map signatures against
+/// the calibration data's SHA-256 hash using the vendor's public key.
 ///
-/// This is a structural placeholder. Full RSA verification requires:
+/// # Current Status
+///
+/// **Not implemented.** Full RSA verification requires:
 /// 1. The vendor's public key (modulus + exponent).
 /// 2. A crypto library for modular exponentiation.
 ///
-/// For now, this function:
+/// Current behavior:
 /// - Returns `NotPresent` if no signature is provided.
 /// - Returns `Unsupported` for actual signature data (pending crypto lib integration).
 ///

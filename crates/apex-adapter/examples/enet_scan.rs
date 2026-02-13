@@ -30,16 +30,8 @@ fn is_plausible_vin(vin: &[u8]) -> bool {
     true
 }
 
-async fn try_read_did(
-    adapter: &EnetAdapter,
-    did: u16,
-    timeout: Duration,
-) -> Option<Vec<u8>> {
-    let req = [
-        0x22u8,
-        (did >> 8) as u8,
-        did as u8,
-    ];
+async fn try_read_did(adapter: &EnetAdapter, did: u16, timeout: Duration) -> Option<Vec<u8>> {
+    let req = [0x22u8, (did >> 8) as u8, did as u8];
     let resp = adapter
         .send_receive(&Bytes::copy_from_slice(&req), timeout)
         .await
@@ -115,7 +107,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         any = true;
 
         let sw = try_read_did(&adapter, apex_common::ecu_type::dids::SW_VERSION, timeout).await;
-        let supplier = try_read_did(&adapter, apex_common::ecu_type::dids::SYSTEM_SUPPLIER_ID, timeout).await;
+        let supplier = try_read_did(
+            &adapter,
+            apex_common::ecu_type::dids::SYSTEM_SUPPLIER_ID,
+            timeout,
+        )
+        .await;
 
         println!(
             "dst=0x{dst:02X} vin={} sw={} supplier={}",

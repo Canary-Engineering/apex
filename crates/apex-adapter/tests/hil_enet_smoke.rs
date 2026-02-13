@@ -22,7 +22,9 @@ fn parse_u8_hex(s: &str) -> u8 {
 }
 
 fn parse_u16_dec(s: &str) -> u16 {
-    s.trim().parse::<u16>().unwrap_or_else(|_| panic!("invalid u16: {s}"))
+    s.trim()
+        .parse::<u16>()
+        .unwrap_or_else(|_| panic!("invalid u16: {s}"))
 }
 
 fn parse_engine_family(s: &str) -> EngineFamily {
@@ -112,4 +114,3 @@ async fn hil_enet_backup_calibration_area_read_only() {
     assert_eq!(backup.size as usize, backup.data.len());
     assert_eq!(backup.checksum, apex_tune_format::crc32(&backup.data));
 }
-

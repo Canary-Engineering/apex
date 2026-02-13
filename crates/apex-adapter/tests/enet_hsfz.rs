@@ -18,9 +18,7 @@ fn build_hsfz_frame(ty: u16, src: u8, dst: u8, payload: &[u8]) -> Vec<u8> {
     out
 }
 
-async fn read_hsfz_frame(
-    stream: &mut tokio::net::TcpStream,
-) -> (u16, u8, u8, Vec<u8>) {
+async fn read_hsfz_frame(stream: &mut tokio::net::TcpStream) -> (u16, u8, u8, Vec<u8>) {
     let mut len_buf = [0u8; 4];
     stream.read_exact(&mut len_buf).await.unwrap();
     let len = u32::from_be_bytes(len_buf) as usize;
@@ -57,12 +55,7 @@ async fn enet_send_receive_ignores_echo_and_returns_message() {
         sock.write_all(&echo).await.unwrap();
 
         // Actual diagnostic response
-        let resp = build_hsfz_frame(
-            0x0001,
-            dst,
-            src,
-            b"\x62\xF1\x90WBAXXXXXXXXXXXXX",
-        );
+        let resp = build_hsfz_frame(0x0001, dst, src, b"\x62\xF1\x90WBAXXXXXXXXXXXXX");
         sock.write_all(&resp).await.unwrap();
     });
 
@@ -122,4 +115,3 @@ async fn enet_send_receive_handles_uds_response_pending() {
 
     server.await.unwrap();
 }
-
