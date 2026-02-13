@@ -78,7 +78,9 @@ pub enum CanaryError {
     ///
     /// For high-risk operations (MG1/MD1 flashing and backups), callers should refuse
     /// to proceed unless the exact identifiers are known and mapped to a memory layout.
-    #[error("unknown ROM for {ecu_type}: hw_part_number='{hw_part_number}', sw_version='{sw_version}'")]
+    #[error(
+        "unknown ROM for {ecu_type}: hw_part_number='{hw_part_number}', sw_version='{sw_version}'. Add a ROM DB whitelist entry for this ECU (recommended), or set allow_unknown_rom=true (unsafe)."
+    )]
     UnknownRom {
         ecu_type: String,
         hw_part_number: String,

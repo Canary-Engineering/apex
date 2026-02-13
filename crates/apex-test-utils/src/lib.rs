@@ -340,7 +340,10 @@ pub fn expected_flash_trace(
         ),
         format!("34:{start:08X}:{size:08X}"),
     ];
-    steps.extend(std::iter::repeat_n("36".to_string(), total_blocks));
+    // Keep MSRV at workspace `rust-version` (1.75): `repeat_n` is newer.
+    for _ in 0..total_blocks {
+        steps.push("36".to_string());
+    }
     steps.push("37".to_string());
     if reset_after_flash {
         steps.push("11:01".to_string());

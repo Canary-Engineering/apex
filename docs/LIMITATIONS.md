@@ -27,7 +27,7 @@ Current FTDI/K+DCAN ISO-TP behavior is sufficient for deterministic mock tests a
 - No partial resume logic exists if verification fails (or if the flash is interrupted).
 - Flash recovery does not implement resume-from-last-written-block.
 - Option patch pipeline exists, but all options are stubbed as `OptionPatchNotImplemented` (ROM patch DB not integrated).
-- ROM database is not implemented (VIN offsets, patch addresses, routine IDs are placeholders).
+- ROM DB whitelist exists (`apex-common`), but it currently contains only TEST-only entries and must be populated from real ECU ID reads (HW/SW strings). MG1/MD1 ops refuse unknown ROMs by default.
 - OTS signature verification/re-signing is not implemented (RSA stubs only).
 
 ## Unlock State

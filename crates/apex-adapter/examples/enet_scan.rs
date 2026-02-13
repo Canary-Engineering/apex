@@ -56,10 +56,10 @@ async fn try_read_did(
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = std::env::args().skip(1);
-    let addr_s = args.next().ok_or_else(|| {
+    let addr_s = args.next().ok_or(
         "Usage: enet_scan <ip> [port] [src_hex]\n\
-         Example: cargo run -p apex-adapter --example enet_scan -- 169.254.1.1 6801 0xF4"
-    })?;
+         Example: cargo run -p apex-adapter --example enet_scan -- 169.254.1.1 6801 0xF4",
+    )?;
     let addr: IpAddr = addr_s.parse()?;
 
     let port = args
@@ -69,7 +69,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .unwrap_or(apex_adapter::enet::ENET_DEFAULT_PORT);
 
     let src = match args.next() {
-        Some(s) => parse_hex_u8(&s).map_err(|e| format!("{e}"))?,
+        Some(s) => parse_hex_u8(&s).map_err(|e| e.to_string())?,
         None => apex_adapter::enet::DEFAULT_TESTER_ADDR,
     };
 
@@ -141,4 +141,3 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     Ok(())
 }
-

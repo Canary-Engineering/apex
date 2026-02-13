@@ -38,6 +38,8 @@ use std::time::Duration;
 use apex_common::CanaryError;
 use bytes::Bytes;
 
+pub mod trace;
+
 /// Information about a discovered adapter.
 ///
 /// Returned by [`Transport::discover`] when scanning for available adapters
