@@ -11,12 +11,15 @@ production-ready MHD Flasher clone.
 
 | Metric | Value |
 |--------|-------|
-| Rust source lines | ~15,500 |
+| Rust source lines (apex core) | ~15,500 |
 | Crates | 9 |
 | Tests passing | 295 |
 | RE findings verified | 12 major items |
 | Firmware ROMs analyzed | 124 |
 | XDF files validated | 102 |
+| Mobile app lines (apex-mobile) | ~4,100 TS/TSX |
+| Mobile app screens | 5 tabs + 3 settings |
+| Mobile app components | 20+ shared reusable |
 
 ---
 
@@ -71,7 +74,7 @@ These are features MHD has that apex has zero code for:
 | **Bootloader patching** | Yes, for OBD unlock | Needed for first-time unlock of MG1/MD1 ECUs | **60-100 hrs** |
 | **OTS map system** | Yes, full AWS S3 integration | Map download, stage selection, compatibility checks | **40-60 hrs** |
 | **Licensing/entitlement** | Yes, SKU-based | Purchase flow, feature gating, activation | **60-80 hrs** (app layer) |
-| **Mobile app UI** | Yes, full Android/iOS | File picker, progress, gauges, settings | **200-400 hrs** (app layer) |
+| **Mobile app UI** | Yes, full Android/iOS | UI is ~95% built in apex-mobile (Expo/RN). Needs backend bridge only. | **40-80 hrs** (bridge layer) |
 | **Backend API** | Yes, JWT auth, secure storage | Server for maps, licenses, telemetry | **80-120 hrs** (app layer) |
 | **Advanced monitoring** | Yes, OxyPlot gauges | Real-time graphing, log management | **40-60 hrs** (app layer) |
 | **JB4 integration** | Yes, MAP 0 check, BEF maps | Third-party hardware support | **20-30 hrs** |
@@ -119,15 +122,15 @@ These are features MHD has that apex has zero code for:
 |----------|-------|-------|
 | Core library completion | 150-200 | Compression, options, KWP2000, bootloader |
 | Hardware validation | 20-40 | Real ECU testing, edge case discovery |
-| Mobile app (Android) | 200-400 | UI, UX, file management, settings |
+| Mobile app bridge layer | 40-80 | UI is 95% done; need API service, real data, error handling |
 | Backend/licensing | 80-120 | Server, auth, map distribution |
 | OTS map system | 40-60 | Map creation, testing, distribution |
 | MultiMap/live features | 40-60 | RAM addresses, steering wheel control |
 | Polish, testing, QA | 80-120 | Production hardening |
-| **Total to full clone** | **~700-1100 hrs** | |
+| **Total to full clone** | **~500-750 hrs** | |
 
-That's roughly **4-7 months of full-time solo development** or
-**2-3 months with a small team (2-3 devs)**.
+That's roughly **3-5 months of full-time solo development** or
+**6-10 weeks with a small team (2-3 devs)**.
 
 ### Where the RE got us
 
@@ -160,8 +163,8 @@ Now the only unknowns are things that **require a car** to test.
    This is the most user-facing feature gap. Each option needs per-ROM
    byte offsets from the XDF database (102 files already validated).
 
-4. **Mobile app** -- start the closed-source app layer. The library API
-   is stable enough to build against.
+4. **Mobile app bridge** -- apex-mobile UI is 95% done. Build the
+   API service layer to replace MockDataContext with real ECU comms.
 
 ---
 
@@ -183,7 +186,7 @@ Now the only unknowns are things that **require a car** to test.
 | KWP2000 (N54) | Yes | **Not implemented** | 60-80 hrs |
 | Data logging | Yes | Basic done | 20-40 hrs for parity |
 | DTC management | Yes | Done | -- |
-| Mobile app | Yes | **Not in scope** (closed layer) | 200-400 hrs |
+| Mobile app | Yes | UI 95% done (apex-mobile, Expo/RN). Needs bridge. | 40-80 hrs |
 | Licensing | Yes | **Not in scope** (closed layer) | 60-80 hrs |
 | Backend API | Yes | **Not in scope** (closed layer) | 80-120 hrs |
 
@@ -194,8 +197,9 @@ the protocol-level unknowns. The remaining 20% is NRV2B compression
 and hardware validation.
 
 The **user-facing product** (full MHD clone with app, maps, licensing)
-is ~15-20% done. Most of what's left is app-layer work, not protocol
-work.
+is ~35-40% done. The mobile app UI is 95% complete (apex-mobile, Expo/RN,
+~4,100 lines across 8 screens and 20+ components). What's left is the
+bridge layer connecting the app to the Rust core, plus backend/licensing.
 
 The hardest single remaining task is **flash options** -- turning the
 50+ stubbed options into working ROM patches requires per-ROM address
