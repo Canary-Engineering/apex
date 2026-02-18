@@ -3,8 +3,9 @@
 use apex_common::{EngineFamily, UnlockType};
 use apex_flash::{flash_ecu, FlashConfig};
 use apex_test_utils::{
-    expected_flash_trace, script_successful_flash, script_successful_flash_for_write,
-    test_calibration_data, test_ecu_id, uds_trace_steps, MockTransport, TestProgressCallback,
+    expected_flash_trace, expected_write_size, script_successful_flash,
+    script_successful_flash_for_write, test_calibration_data, test_ecu_id, uds_trace_steps,
+    MockTransport, TestProgressCallback,
 };
 use apex_uds::UdsClient;
 
@@ -35,6 +36,7 @@ async fn flash_rejects_when_preflash_conditions_not_met_and_makes_no_requests() 
         unlock_type: Some(UnlockType::Bench),
         recovery_base_dir: None,
         recovery_ecu_id: None,
+        stock_backup_firmware: None,
     };
 
     let err = flash_ecu(&mut uds, &config, None).await.unwrap_err();
@@ -69,6 +71,7 @@ async fn e2e_flash_b58_with_progress() {
         unlock_type: Some(UnlockType::Bench),
         recovery_base_dir: None,
         recovery_ecu_id: None,
+        stock_backup_firmware: None,
     };
 
     let result = flash_ecu(&mut uds, &config, Some(&cb)).await.unwrap();
@@ -122,6 +125,7 @@ async fn e2e_flash_validates_tune_then_writes() {
         unlock_type: Some(UnlockType::Bench),
         recovery_base_dir: None,
         recovery_ecu_id: None,
+        stock_backup_firmware: None,
     };
 
     let result = flash_ecu(&mut uds, &config, None).await.unwrap();
@@ -158,6 +162,7 @@ async fn e2e_flash_apex_container_tune() {
         unlock_type: None,
         recovery_base_dir: None,
         recovery_ecu_id: None,
+        stock_backup_firmware: None,
     };
     let result = flash_ecu(&mut uds, &config, None).await.unwrap();
     assert!(result.success);
@@ -201,6 +206,7 @@ async fn e2e_flash_all_engine_families() {
             unlock_type,
             recovery_base_dir: None,
             recovery_ecu_id: None,
+            stock_backup_firmware: None,
         };
         let result = flash_ecu(&mut uds, &config, None)
             .await
@@ -231,6 +237,7 @@ async fn e2e_trace_parity_map_flow() {
         unlock_type: Some(UnlockType::Bench),
         recovery_base_dir: None,
         recovery_ecu_id: None,
+        stock_backup_firmware: None,
     };
     flash_ecu(&mut uds, &config, None).await.unwrap();
 
@@ -244,11 +251,8 @@ async fn e2e_trace_parity_full_flow() {
     let mock = MockTransport::new();
     script_successful_flash_for_write(&mock, EngineFamily::B58, apex_tune_format::WriteType::Full);
 
-    let ecu_type = apex_common::EcuType::from_engine_family(EngineFamily::B58);
-    let map = ecu_type.memory_map();
-    let cal = map.calibration_sector().unwrap();
-    let prog = map.program_sector().unwrap();
-    let tune_data = vec![0xA5; (cal.size + prog.size) as usize];
+    let full_size = expected_write_size(EngineFamily::B58, apex_tune_format::WriteType::Full);
+    let tune_data = vec![0xA5; full_size];
 
     let mut uds = UdsClient::new(mock.clone());
     let config = FlashConfig {
@@ -266,6 +270,7 @@ async fn e2e_trace_parity_full_flow() {
         unlock_type: Some(UnlockType::Bench),
         recovery_base_dir: None,
         recovery_ecu_id: None,
+        stock_backup_firmware: None,
     };
     flash_ecu(&mut uds, &config, None).await.unwrap();
 
@@ -301,6 +306,7 @@ async fn e2e_trace_parity_stock_keep_unlock_with_reset() {
         unlock_type: Some(UnlockType::Bench),
         recovery_base_dir: None,
         recovery_ecu_id: None,
+        stock_backup_firmware: None,
     };
     flash_ecu(&mut uds, &config, None).await.unwrap();
 

@@ -207,6 +207,27 @@ pub fn test_calibration_data(engine_family: EngineFamily, fill_byte: u8) -> Vec<
     vec![fill_byte; cal.size as usize]
 }
 
+/// Compute the expected tune data size for a given write type and engine family.
+///
+/// Mirrors the logic in `write_plan_for` so test helpers stay consistent.
+pub fn expected_write_size(engine_family: EngineFamily, write_type: WriteType) -> usize {
+    let ecu_type = EcuType::from_engine_family(engine_family);
+    let map = ecu_type.memory_map();
+    let cal = map.calibration_sector().expect("no calibration sector");
+    match write_type {
+        WriteType::Map | WriteType::StockMap | WriteType::StockEraseUnlock | WriteType::StockKeepUnlock => {
+            cal.size as usize
+        }
+        WriteType::Full | WriteType::Long => {
+            if let Some(program) = map.program_sector() {
+                (cal.size + program.size) as usize
+            } else {
+                (map.flash_start + map.flash_size - cal.start) as usize
+            }
+        }
+    }
+}
+
 /// Build a calibration buffer for the given engine family with a valid VIN at `vin_offset`.
 pub fn test_calibration_with_vin(
     engine_family: EngineFamily,
@@ -236,17 +257,7 @@ pub fn script_successful_flash_for_write(
 ) {
     let ecu_type = EcuType::from_engine_family(engine_family);
     let map = ecu_type.memory_map();
-    let cal = map.calibration_sector().expect("no calibration sector");
-    let size = match write_type {
-        WriteType::Map
-        | WriteType::StockMap
-        | WriteType::StockEraseUnlock
-        | WriteType::StockKeepUnlock => cal.size as usize,
-        WriteType::Full | WriteType::Long => {
-            let program = map.program_sector().expect("no program sector");
-            (cal.size + program.size) as usize
-        }
-    };
+    let size = expected_write_size(engine_family, write_type);
     let transfer_size = map.transfer_size as usize;
     let total_blocks = size.div_ceil(transfer_size);
 
@@ -286,17 +297,7 @@ pub fn script_successful_flash_resume_for_write(
 ) {
     let ecu_type = EcuType::from_engine_family(engine_family);
     let map = ecu_type.memory_map();
-    let cal = map.calibration_sector().expect("no calibration sector");
-    let size = match write_type {
-        WriteType::Map
-        | WriteType::StockMap
-        | WriteType::StockEraseUnlock
-        | WriteType::StockKeepUnlock => cal.size as usize,
-        WriteType::Full | WriteType::Long => {
-            let program = map.program_sector().expect("no program sector");
-            (cal.size + program.size) as usize
-        }
-    };
+    let size = expected_write_size(engine_family, write_type);
     let transfer_size = map.transfer_size as usize;
     let total_blocks = size.div_ceil(transfer_size);
 
@@ -369,16 +370,8 @@ pub fn expected_flash_trace(
     let ecu_type = EcuType::from_engine_family(engine_family);
     let map = ecu_type.memory_map();
     let cal = map.calibration_sector().expect("no calibration sector");
-    let (start, size) = match write_type {
-        WriteType::Map
-        | WriteType::StockMap
-        | WriteType::StockEraseUnlock
-        | WriteType::StockKeepUnlock => (cal.start, cal.size),
-        WriteType::Full | WriteType::Long => {
-            let program = map.program_sector().expect("no program sector");
-            (cal.start, cal.size + program.size)
-        }
-    };
+    let size = expected_write_size(engine_family, write_type) as u32;
+    let start = cal.start;
     let total_blocks = (size as usize).div_ceil(map.transfer_size as usize);
 
     let mut steps = vec![

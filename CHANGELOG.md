@@ -5,6 +5,69 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.5.0] - 2026-02-18
+
+### Added
+
+- **`apex-common::checksum`** — Complete Bosch ERCOSEK checksum module with:
+  - `verify_bosch10_le/be` and `fix_bosch10_le/be` for Bosch10 masked sums
+  - `sum32_le/be`, `sum16_le`, `crc32_ieee` algorithms
+  - `parse_ercosek()` for MEVD17.2 FADECAFE-delimited checksum extraction
+  - `parse_tc298_checksums()` for TC298/AURIX fixed-offset table parsing
+  - `extract_cal_start_from_deadbeef()` for cal_start determination
+  - `fix_offset_for_external_flash()` for QSPI address correction
+  - `ChecksumRecord`, `Tc298ChecksumRecord`, `ErcosekAnalysis`, `Tc298Analysis`
+  - Full test coverage (18 unit tests)
+- **`docs/BOSCH_CHECKSUMS.md`** — Complete documentation of the Bosch ERCOSEK
+  checksum system covering both MEVD17.2 (delimiter-based) and TC298/AURIX
+  (fixed-offset) formats, algorithm details, sentinel patterns, and BM3
+  implementation architecture.
+- **`docs/RESEARCH_STATUS.md`** — Master research status document with 12
+  verified items, remaining gaps, verification priorities, and RE artifact index.
+
+### Changed
+
+- **`apex-common::ecu_type`** — Updated MPC5777M documentation: confirmed both
+  MPC5777M and TC298 use the same 0x80000000 virtual UDS address model. The
+  bootloader maps virtual to physical internally. Added PFlash size difference
+  (7.5 MB vs 8 MB).
+
+## [0.4.0] - 2026-02-13
+
+### Added
+
+- **`apex-common::sgbm`** — BMW SGBM (Software Gruppe Block Manager) header
+  parser. Scans firmware binaries for Bosch `#DME` and Siemens `REGE` headers
+  to detect ECU sub-variant (MG1CS003, MG1CS024, MG1CS201, MEVD17.2.8, etc.).
+  Handles all supported engine families (B58, S58, S63, N55/S55, N54).
+- **`apex-common::EcuSubVariant`** — Enum for ECU hardware sub-variants with
+  processor identification. Maps SGBM header IDs to typed variants and provides
+  `from_firmware()` for automatic detection.
+- **`apex-common::ecu_type::dids::MEMORY_SEGMENTATION_TABLE`** — DID 0x2501
+  constant for runtime memory layout verification.
+- **`apex-uds::UdsClient::query_memory_segmentation()`** — Reads the ECU's
+  memory segmentation table (DID 0x2501) for runtime map verification.
+- **`apex-flash::FlashConfig::stock_backup_firmware`** — Optional field for
+  stock backup firmware data. When provided, the flash pipeline performs SGBM
+  sub-variant validation before flashing.
+- **`apex-flash`** — Pre-flash SGBM sub-variant safety check. Verifies that
+  the ECU sub-variant detected in stock firmware matches the resolved ECU type,
+  preventing cross-architecture writes (e.g. MG1CS003/MPC5777M vs
+  MG1CS024/TC298).
+- **`apex-common::rom_db`** — Two old S63 ROM entries (000010CA3B8C01,
+  000010CA598C01) mapped to `EcuType::Mevd172` instead of `Mg1`, fixing the
+  incorrect default S63→MG1 mapping for pre-F90 M5/M6 vehicles.
+
+### Changed
+
+- **`apex-common::ecu_type`** — All memory map constants now carry
+  **UNVERIFIED** warnings. Module-level safety documentation explains the
+  verification gap and references external research documents.
+- **`apex-common::ecu_type`** — Fixed processor comments: MSD80/81 corrected
+  from `MPC5xx` to `TriCore TC1796`, MG1 from `TriCore TC277` to `MPC5777M or
+  AURIX TC298 (varies)`, MEVD17.2 corrected from `TriCore` to `TriCore TC1797`,
+  MD1 from `TriCore TC277` to `AURIX TC298 (probable)`.
+
 ## [0.3.1] - 2026-02-13
 
 ### Added

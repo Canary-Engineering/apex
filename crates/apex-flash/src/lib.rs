@@ -85,6 +85,13 @@ pub struct FlashConfig {
     pub recovery_base_dir: Option<PathBuf>,
     /// Optional stable ECU instance id for recovery file naming.
     pub recovery_ecu_id: Option<String>,
+    /// Optional stock backup firmware data for SGBM sub-variant detection.
+    ///
+    /// If provided, the flash pipeline will analyze SGBM headers to verify
+    /// the ECU sub-variant matches the expected ECU type before flashing.
+    /// This is a critical safety check for MG1/MD1 ECUs where multiple
+    /// processor variants exist (MG1CS003 vs MG1CS024 vs MG1CS201).
+    pub stock_backup_firmware: Option<Vec<u8>>,
 }
 
 /// Result of a completed flash operation.
@@ -207,19 +214,26 @@ fn write_plan_for(map: &EcuMemoryMap, write_type: WriteType) -> Result<WritePlan
             expected_len: cal.size as usize,
         }),
         WriteType::Full | WriteType::Long => {
-            let program = map
-                .program_sector()
-                .ok_or_else(|| CanaryError::Internal("no program sector".into()))?;
-            if program.start != cal.start + cal.size {
-                return Err(CanaryError::Internal(
-                    "calibration/program sectors are not contiguous for full write".into(),
-                ));
+            if let Some(program) = map.program_sector() {
+                if program.start != cal.start + cal.size {
+                    return Err(CanaryError::Internal(
+                        "calibration/program sectors are not contiguous for full write"
+                            .into(),
+                    ));
+                }
+                Ok(WritePlan {
+                    start: cal.start,
+                    size: cal.size + program.size,
+                    expected_len: (cal.size + program.size) as usize,
+                })
+            } else {
+                let full_size = map.flash_start + map.flash_size - cal.start;
+                Ok(WritePlan {
+                    start: cal.start,
+                    size: full_size,
+                    expected_len: full_size as usize,
+                })
             }
-            Ok(WritePlan {
-                start: cal.start,
-                size: cal.size + program.size,
-                expected_len: (cal.size + program.size) as usize,
-            })
         }
     }
 }
@@ -289,6 +303,38 @@ pub async fn flash_ecu<T: Transport>(
             sw_version: config.ecu_id.sw_version.clone(),
         });
     }
+    // SGBM sub-variant safety check: if stock backup firmware is available,
+    // verify that the detected ECU sub-variant is compatible with the ECU type
+    // we resolved above. This catches cases where an MG1CS003 (MPC5777M) ECU
+    // is being flashed with data intended for MG1CS024 (TC298), which have
+    // different flash architectures.
+    if let Some(ref backup_fw) = config.stock_backup_firmware {
+        if let Some(subvariant) = apex_common::EcuSubVariant::from_firmware(backup_fw) {
+            let expected_ecu_type = subvariant.ecu_type();
+            if expected_ecu_type != ecu_type {
+                return Err(CanaryError::FlashWriteRejected {
+                    reason: format!(
+                        "SGBM sub-variant mismatch: firmware identifies as {} (ECU type {}), \
+                         but flash target resolved to {}. This likely means the wrong memory map \
+                         would be used. Aborting for safety.",
+                        subvariant, expected_ecu_type, ecu_type
+                    ),
+                });
+            }
+            warnings.push(format!(
+                "SGBM verified: ECU sub-variant {} (processor: {})",
+                subvariant,
+                subvariant.processor()
+            ));
+        } else {
+            warnings.push(
+                "SGBM: no recognized headers found in backup firmware; \
+                 sub-variant verification skipped"
+                    .to_string(),
+            );
+        }
+    }
+
     let plan = write_plan_for(&map, config.write_type)?;
     validate_write_plan_safety(&map, &plan)?;
 
@@ -749,6 +795,7 @@ mod tests {
             unlock_type: None,
             recovery_base_dir: None,
             recovery_ecu_id: None,
+            stock_backup_firmware: None,
         };
         let err = flash_ecu(&mut uds, &config, None).await.unwrap_err();
         let msg = err.to_string();
@@ -774,6 +821,7 @@ mod tests {
             unlock_type: None,
             recovery_base_dir: None,
             recovery_ecu_id: None,
+            stock_backup_firmware: None,
         };
         let err = flash_ecu(&mut uds, &config, None).await.unwrap_err();
         let msg = err.to_string();
@@ -784,12 +832,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn flash_rejects_full_write_with_map_sized_data() {
+    async fn flash_rejects_full_write_with_wrong_sized_data() {
         let mock = MockTransport::new();
         let mut uds = UdsClient::new(mock);
         let config = FlashConfig {
             ecu_id: test_ecu_id(EngineFamily::B58),
-            tune_data: test_calibration_data(EngineFamily::B58, 0x00),
+            tune_data: vec![0x00; 1024], // obviously wrong size
             backup_verified: true,
             options: vec![],
             write_type: apex_tune_format::WriteType::Full,
@@ -799,15 +847,16 @@ mod tests {
             force_sw_version: None,
             allow_unknown_rom: false,
             preflash_conditions: None,
-            unlock_type: None,
+            unlock_type: Some(apex_common::UnlockType::Bench),
             recovery_base_dir: None,
             recovery_ecu_id: None,
+            stock_backup_firmware: None,
         };
         let err = flash_ecu(&mut uds, &config, None).await.unwrap_err();
         let msg = err.to_string();
         assert!(
-            msg.contains("expected size") && msg.contains("Full"),
-            "expected full-write size mismatch, got: {msg}"
+            msg.contains("does not match"),
+            "expected size mismatch error, got: {msg}"
         );
     }
 
@@ -834,6 +883,7 @@ mod tests {
             unlock_type: Some(UnlockType::Bench),
             recovery_base_dir: None,
             recovery_ecu_id: None,
+            stock_backup_firmware: None,
         };
         let result = flash_ecu(&mut uds, &config, Some(&cb)).await.unwrap();
         assert!(result.success);
@@ -882,6 +932,7 @@ mod tests {
             unlock_type: None,
             recovery_base_dir: None,
             recovery_ecu_id: None,
+            stock_backup_firmware: None,
         };
         let result = flash_ecu(&mut uds, &config, None).await.unwrap();
         assert!(result.success);
@@ -909,6 +960,7 @@ mod tests {
             unlock_type: None,
             recovery_base_dir: None,
             recovery_ecu_id: None,
+            stock_backup_firmware: None,
         };
         let result = flash_ecu(&mut uds, &config, None).await.unwrap();
         assert!(result.success);
@@ -936,6 +988,7 @@ mod tests {
             unlock_type: Some(UnlockType::Bench),
             recovery_base_dir: None,
             recovery_ecu_id: None,
+            stock_backup_firmware: None,
         };
         let result = flash_ecu(&mut uds, &config, None).await.unwrap();
         assert!(result.success);
@@ -986,6 +1039,7 @@ mod tests {
             unlock_type: Some(UnlockType::Bench),
             recovery_base_dir: Some(tmp.path().to_path_buf()),
             recovery_ecu_id: Some("resume-test-ecu".into()),
+            stock_backup_firmware: None,
         };
 
         let result = flash_ecu(&mut uds, &config, None).await.unwrap();
@@ -1066,6 +1120,7 @@ mod tests {
             unlock_type: Some(UnlockType::Bench),
             recovery_base_dir: Some(tmp.path().to_path_buf()),
             recovery_ecu_id: Some("checksum-test-ecu".into()),
+            stock_backup_firmware: None,
         };
 
         let result = flash_ecu(&mut uds, &config, None).await.unwrap();
@@ -1101,6 +1156,7 @@ mod tests {
             unlock_type: Some(UnlockType::Bench),
             recovery_base_dir: None,
             recovery_ecu_id: None,
+            stock_backup_firmware: None,
         };
         // Options are applied AFTER session+security, so we need to get past those
         let err = flash_ecu(&mut uds, &config, None).await.unwrap_err();
@@ -1134,6 +1190,7 @@ mod tests {
             unlock_type: Some(UnlockType::Bench),
             recovery_base_dir: None,
             recovery_ecu_id: None,
+            stock_backup_firmware: None,
         };
         let err = flash_ecu(&mut uds, &config, None).await.unwrap_err();
         let msg = err.to_string();

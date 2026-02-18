@@ -398,6 +398,21 @@ impl<T: Transport> UdsClient<T> {
         Ok(resp.slice(3..))
     }
 
+    /// Query the ECU's memory segmentation table (DID 0x2501).
+    ///
+    /// Returns the raw bytes of the ECU's reported memory layout. The format
+    /// is ECU-specific, but typically contains a list of memory blocks with
+    /// start address, size, and erase/program granularity.
+    ///
+    /// This can be used to verify hardcoded memory maps at runtime before
+    /// performing destructive flash operations. If the ECU does not support
+    /// this DID, it will return a UDS negative response (typically NRC 0x31
+    /// "request out of range").
+    pub async fn query_memory_segmentation(&self) -> Result<Bytes, CanaryError> {
+        self.read_data_by_identifier(apex_common::ecu_type::dids::MEMORY_SEGMENTATION_TABLE)
+            .await
+    }
+
     /// Write data by identifier (0x2E).
     pub async fn write_data_by_identifier(&self, did: u16, data: &[u8]) -> Result<(), CanaryError> {
         let mut req = vec![data::WRITE_DATA_BY_ID, (did >> 8) as u8, did as u8];

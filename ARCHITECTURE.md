@@ -40,7 +40,7 @@ This document describes how the crates fit together and how data flows for flash
                     └──────────────────────┘
 
     All crates depend on apex-common (types, errors, progress,
-    ecu_status, unlock, preflash, adaptation).
+    ecu_status, unlock, preflash, adaptation, sgbm).
 
     apex-test-utils provides MockTransport and fixtures for testing.
 ```
@@ -57,6 +57,10 @@ This document describes how the crates fit together and how data flows for flash
 6. **apex-uds** runs request download (address + size), then a loop of transfer data (block counter + payload) with configurable retry on failure (`max_retries`), then request transfer exit.
 7. If `config.reset_after_flash`, **apex-uds** sends an ECU hard reset (0x11).
 8. Progress is reported via `ProgressCallback` to the app.
+
+### Pre-flash SGBM validation
+
+If `FlashConfig::stock_backup_firmware` is provided, the flash pipeline parses BMW SGBM block headers from the backup to detect the ECU sub-variant (e.g. MG1CS003 vs MG1CS024). If the detected sub-variant's parent ECU type does not match the resolved ECU type, the flash is rejected to prevent cross-architecture writes. See `apex_common::sgbm` for the parser and `apex_common::EcuSubVariant` for the mapping.
 
 ### Protocol routing note
 

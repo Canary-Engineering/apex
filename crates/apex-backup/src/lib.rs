@@ -156,6 +156,7 @@ pub async fn restore_stock<T: Transport>(
         unlock_type,
         recovery_base_dir: None,
         recovery_ecu_id: None,
+        stock_backup_firmware: None,
     };
     apex_flash::flash_ecu(uds, &config, progress).await?;
     Ok(())

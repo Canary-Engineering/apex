@@ -10,7 +10,7 @@
 //! - We want the same behavior: refuse unknown combinations by default for
 //!   high-risk operations (flashing), while still allowing explicit overrides.
 
-use crate::ecu_type::{MD1_MEMORY_MAP, MG1_MEMORY_MAP};
+use crate::ecu_type::{MD1_MEMORY_MAP, MEVD172_MEMORY_MAP, MG1_MEMORY_MAP};
 use crate::{EcuId, EcuMemoryMap, EcuType, EngineFamily};
 
 /// Key used to identify a ROM/ECU variant.
@@ -96,6 +96,39 @@ static ROMS: &[RomDefinition] = &[
         memory_map: MD1_MEMORY_MAP,
         vin_offset: None,
         notes: "TEST ONLY (mock ECU IDs)",
+    },
+    // -----------------------------------------------------------------
+    // S63 old ROMs — use MEVD17.2.8 (NOT MG1!)
+    //
+    // These pre-F90 S63 ROMs (F10 M5, F12/F13 M6) run on MEVD17.2.8
+    // (TriCore TC1797), while newer S63 ROMs (F90 M5) use MG1CS201
+    // (TC298). The default EngineFamily::S63 → EcuType::Mg1 mapping is
+    // WRONG for these old ROMs.
+    //
+    // The MEVD172 memory map is used here as the closest match, but it
+    // is UNVERIFIED and may differ from the actual MEVD17.2.8 layout.
+    // -----------------------------------------------------------------
+    RomDefinition {
+        key: RomKey {
+            engine_family: EngineFamily::S63,
+            hw_part_number: "UNKNOWN",
+            sw_version: "000010CA3B8C01",
+        },
+        ecu_type: EcuType::Mevd172,
+        memory_map: MEVD172_MEMORY_MAP,
+        vin_offset: None,
+        notes: "S63 OLD (F10 M5 / F12 M6) — MEVD17.2.8, NOT MG1. XDF source: BMW-XDFs/S63/",
+    },
+    RomDefinition {
+        key: RomKey {
+            engine_family: EngineFamily::S63,
+            hw_part_number: "UNKNOWN",
+            sw_version: "000010CA598C01",
+        },
+        ecu_type: EcuType::Mevd172,
+        memory_map: MEVD172_MEMORY_MAP,
+        vin_offset: None,
+        notes: "S63 OLD (F10 M5 / F12 M6) — MEVD17.2.8, NOT MG1. XDF source: BMW-XDFs/S63/",
     },
 ];
 
