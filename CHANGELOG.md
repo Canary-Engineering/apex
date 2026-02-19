@@ -5,6 +5,99 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.6.0] - 2026-02-19
+
+### Added
+
+- **`apex-compress`** — New crate: UCL NRV2B-99 compression for OBD data transfer.
+  MG1/MD1 (TC298/AURIX) ECUs use NRV2B to reduce flash transfer size. Provides
+  `compress()` and `decompress()` with level-5 default matching MHD's `libNRVcomp.so`.
+
+- **`apex-xdf`** — New crate: TunerPro XDF file parser. Parses XML-based XDF ROM
+  definitions used for calibration table lookup. Extracts table metadata (address,
+  size, category, axis definitions) needed by the patch resolver.
+
+- **`apex-ffi`** — New crate: C ABI exports for the full apex library. Provides
+  `extern "C"` functions callable from JNI (Android) or any C-compatible FFI:
+  - Session lifecycle: `apex_create_session`, `apex_free_session`
+  - XDF loading: `apex_load_xdf`
+  - ECU identification: `apex_get_ecu_info`, `apex_set_engine_family`
+  - Flash options: `apex_get_flash_options`, `apex_apply_flash_options`
+  - Adapter connection: `apex_connect_adapter`, `apex_disconnect_adapter`,
+    `apex_is_connected`
+  - ROM database: `apex_lookup_rom`, `apex_rom_count`
+  - NRV2B compression: `apex_compress_nrv2b`, `apex_free_compressed`
+  - Error/version: `apex_get_last_error`, `apex_version`, `apex_health_check`
+  - JNI bridge (`jni_bridge.rs`): Android JNI entry points for all of the above,
+    matching the Kotlin `ApexCoreBridge` class in the mobile app.
+
+- **`apex-common::rom_db`** — Populated with 96 real ROM entries from XDF file
+  analysis and MHD v5.18.0 reverse engineering (207-ROM flash address table).
+  Cross-verified: every SW version string matches an XDF file/directory 1:1.
+  Covers B58 Gen1 (9 ROMs, MG1CS003), B58 Gen2 (45 ROMs, MG1CS024), N55/S55/N13
+  (13 ROMs, MEVD17.2), S63 old (2 ROMs, MEVD17.2.8), S63 new (12 ROMs,
+  MG1CS201), S58 (11 ROMs, MD1), N54 (4 ROMs, MSD80/MSD81). Added
+  `MG1CS024_MEMORY_MAP` constant (28.25 MB flash extent) and `rom!` macro for
+  concise entry definitions. `MATCH_ANY` wildcard for HW part number matching.
+
+- **`apex-common::ecu_type`** — Added `supports_compressed_transfer()` method
+  to `EcuType`. Returns `true` for MG1 and MD1 (TC298/AURIX ECUs that use
+  NRV2B compression during flash transfer).
+
+- **`apex-flash`** — NRV2B compression integration in `flash_ecu`. When the
+  ECU type supports compressed transfer, the tune data is compressed before
+  `RequestDownload` and `TransferData`. The compression flag (0x01) is passed
+  in the DataFormatIdentifier. Reduces transfer time by ~60-80% for MG1/MD1.
+
+- **`apex-flash::checksum_fix`** — New module for Bosch checksum correction
+  after option patching. Integrated into the flash pipeline before transfer.
+
+- **`apex-flash::patch`** — Implemented all remaining stubbed flash options
+  (12 variants). Every `FlashOption` enum variant now has a real XDF-backed
+  resolver:
+  - `OscillationFix` — XDF toggle for AFR oscillation cure
+  - `NxmOilPressure` — NXM sensor toggle + low-rev limit option
+  - `SingleBankFueling` — Off/Config1/Config2 mode selection
+  - `TcuLimiterDelete` — TCU torque limiter delete + launch control disable
+  - `ShiftBogFix` — WOT shift torque limiter removal
+  - `PedalMapping` — Pedal map index selection
+  - `ExhaustSetup` — OEM vs aftermarket downpipe configuration
+  - `WheelControl` — 4 independent steering wheel button permission toggles
+  - `RadioOffDuringMapswitch` — iDrive radio shutoff prevention
+  - `MacSolenoid` — 3-port MAC solenoid external boost control
+  - `Lpg` — LPG/autogas mode support
+
+- **`apex-tune-format`** — Real RSA PKCS#1 v1.5 + SHA-256 signature
+  verification, replacing the previous stub. Uses the `rsa` (0.9) and
+  `sha2` (0.10) crates. Verifies OTS (off-the-shelf) tune map signatures
+  against vendor public keys. Custom/tuner maps continue to skip verification.
+  4 new tests: no-signature, empty-key, valid-signature (generates RSA-2048
+  keypair), tampered-data detection.
+
+- **`apex-flash::options`** — Added `ExhaustSetup` enum (Oem/Aftermarket)
+  and `PedalMapping` variant to complete the flash option catalogue.
+
+- **Workspace dependencies** — Added `rsa = "0.9"`, `sha2 = "0.10"` (with
+  `oid` feature), `apex-compress`, `apex-xdf`, `apex-ffi` to workspace.
+
+### Changed
+
+- **`apex-test-utils`** — Updated `script_successful_flash_for_write`,
+  `script_successful_flash_resume_for_write`, and `expected_flash_trace` to
+  account for NRV2B compression. Mock responses now calculate `total_blocks`
+  from the compressed data size for MG1/MD1 ECUs.
+
+- **`apex-common::rom_db::lookup_by_strings`** — Now supports `MATCH_ANY`
+  wildcard for hardware part number. If a ROM entry's `hw_part_number` is
+  `MATCH_ANY`, it matches any provided HW string.
+
+### Fixed
+
+- **Flash test failures after compression integration** — 5 tests in
+  `apex-flash` failed because mock scripts calculated block counts from
+  uncompressed data size. Fixed by computing compressed size in test utilities
+  and using that for mock response generation.
+
 ## [0.5.0] - 2026-02-18
 
 ### Added

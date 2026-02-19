@@ -5,7 +5,10 @@
 //! Uses UDS RequestUpload (0x35) + TransferData (0x36) to read the
 //! calibration area. Restore uses the same flash flow as apex-flash.
 
-use apex_common::{CanaryError, EcuId, EcuType, ProgressCallback, ProgressEvent, ProgressPhase};
+use apex_common::{
+    ecu_type::PFLASH_BASE, CanaryError, EcuId, EcuType, ProgressCallback, ProgressEvent,
+    ProgressPhase,
+};
 use apex_transport::Transport;
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
@@ -67,7 +70,8 @@ pub async fn create_backup<T: Transport>(
         });
     }
 
-    let ecu_max_payload = uds.request_upload(cal.start, cal.size).await?;
+    let uds_addr = PFLASH_BASE + cal.start;
+    let ecu_max_payload = uds.request_upload(uds_addr, cal.size).await?;
 
     // Clamp to our map's known-safe transfer size.
     let transfer_size = (map.transfer_size as usize).min(ecu_max_payload);

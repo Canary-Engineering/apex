@@ -46,16 +46,18 @@ async fn read_bootloader_happy_path() {
     assert_eq!(reqs.len(), 1 + total_blocks + 1);
 
     // RequestUpload should target the bootloader sector with DFI=0x00 and ALFI=0x44.
+    // UDS addresses use PFLASH_BASE + offset.
+    let uds_addr = bl.uds_address();
     assert_eq!(
         reqs[0].as_ref(),
         &[
             0x35,
             0x00,
             0x44,
-            (bl.start >> 24) as u8,
-            (bl.start >> 16) as u8,
-            (bl.start >> 8) as u8,
-            bl.start as u8,
+            (uds_addr >> 24) as u8,
+            (uds_addr >> 16) as u8,
+            (uds_addr >> 8) as u8,
+            uds_addr as u8,
             (bl.size >> 24) as u8,
             (bl.size >> 16) as u8,
             (bl.size >> 8) as u8,

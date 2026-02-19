@@ -13,5 +13,6 @@ publish = false
 apex-common.workspace = true
 apex-transport.workspace = true
 apex-tune-format.workspace = true
+apex-compress.workspace = true
 tokio.workspace = true
 bytes.workspace = true

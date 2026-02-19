@@ -19,6 +19,7 @@
 //! and connection monitoring during the flash operation.
 
 pub mod bootloader;
+pub mod checksum_fix;
 #[cfg(feature = "dangerous-unlock-ops")]
 #[path = "restricted.rs"]
 pub mod dangerous;
@@ -29,8 +30,9 @@ pub mod session;
 pub mod stock;
 
 use apex_common::{
-    unlock_requirement, validate_preflash, CanaryError, EcuId, EcuMemoryMap, EcuType,
-    PreFlashCondition, ProgressCallback, ProgressEvent, ProgressPhase, UnlockMethod, UnlockType,
+    ecu_type::PFLASH_BASE, unlock_requirement, validate_preflash, CanaryError, EcuId, EcuMemoryMap,
+    EcuType, PreFlashCondition, ProgressCallback, ProgressEvent, ProgressPhase, UnlockMethod,
+    UnlockType,
 };
 use apex_transport::Transport;
 use apex_tune_format::WriteType;
@@ -407,7 +409,31 @@ pub async fn flash_ecu<T: Transport>(
     if !config.options.is_empty() {
         patch::apply_options(&mut tune_data, &config.options, &config.ecu_id)?;
     }
+    let cal_start = map.calibration_sector().map(|s| s.start).unwrap_or(0);
+    checksum_fix::fix_checksums(&mut tune_data, ecu_type, cal_start);
     let expected_checksum = apex_tune_format::crc32(&tune_data);
+
+    // Compress tune data if the ECU type supports compressed transfers.
+    // MG1/MD1 ECUs use NRV2B compression for faster OBD transfers.
+    let (flash_data, compressed) = if ecu_type.supports_compressed_transfer() {
+        match apex_compress::compress(&tune_data) {
+            Ok(compressed_data) => {
+                tracing::info!(
+                    "Compressed {} -> {} bytes ({:.0}%)",
+                    tune_data.len(),
+                    compressed_data.len(),
+                    (compressed_data.len() as f64 / tune_data.len() as f64) * 100.0
+                );
+                (compressed_data, true)
+            }
+            Err(e) => {
+                tracing::warn!("Compression failed, using uncompressed transfer: {e}");
+                (tune_data.clone(), false)
+            }
+        }
+    } else {
+        (tune_data.clone(), false)
+    };
 
     // -- Recovery check: detect interrupted flash and determine resume --
     let mut skip_erase = false;
@@ -495,11 +521,12 @@ pub async fn flash_ecu<T: Transport>(
             expected_checksum,
         )?;
         emit_progress(progress, ProgressPhase::Erasing, 0, 0, "Flashing the ECU.");
+        let uds_erase_addr = PFLASH_BASE + plan.start;
         let erase_params = vec![
-            (plan.start >> 24) as u8,
-            (plan.start >> 16) as u8,
-            (plan.start >> 8) as u8,
-            plan.start as u8,
+            (uds_erase_addr >> 24) as u8,
+            (uds_erase_addr >> 16) as u8,
+            (uds_erase_addr >> 8) as u8,
+            uds_erase_addr as u8,
             (plan.size >> 24) as u8,
             (plan.size >> 16) as u8,
             (plan.size >> 8) as u8,
@@ -519,7 +546,10 @@ pub async fn flash_ecu<T: Transport>(
 
     // -- Phase 5: Request download --
     emit_progress(progress, ProgressPhase::Writing, 0, 0, "Flashing the ECU.");
-    let ecu_max_payload = uds.request_download(plan.start, plan.size, 0x00).await?;
+    let uds_download_addr = PFLASH_BASE + plan.start;
+    let ecu_max_payload = uds
+        .request_download(uds_download_addr, flash_data.len() as u32, if compressed { 0x01 } else { 0x00 })
+        .await?;
 
     // -- Phase 6: Transfer data blocks (with retry) --
     // Use the ECU-provided max payload size (from 0x74 response) as the hard ceiling,
@@ -530,7 +560,7 @@ pub async fn flash_ecu<T: Transport>(
             "negotiated transfer size is 0".into(),
         ));
     }
-    let data = &tune_data[..];
+    let data = &flash_data[..];
     let total_blocks = data.len().div_ceil(transfer_size);
     update_recovery_point(
         config,
@@ -612,7 +642,8 @@ pub async fn flash_ecu<T: Transport>(
             "Verifying written data (readback)...",
         );
 
-        let ecu_max_payload = uds.request_upload(plan.start, plan.size).await?;
+        let uds_verify_addr = PFLASH_BASE + plan.start;
+        let ecu_max_payload = uds.request_upload(uds_verify_addr, plan.size).await?;
 
         // For progress estimation, use the ECU-provided max upload payload length as a hint.
         // The ECU may send smaller blocks, so the loop also breaks on `remaining == 0`.

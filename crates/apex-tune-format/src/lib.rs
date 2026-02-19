@@ -641,40 +641,44 @@ impl std::fmt::Display for SignatureVerifyResult {
     }
 }
 
-/// Verify an RSA signature over calibration data.
+/// Verify an RSA PKCS#1 v1.5 signature over calibration data.
 ///
-/// Stub for RSA PKCS#1 v1.5 signature verification (not yet implemented).
+/// Computes SHA-256 of `calibration_data` and verifies the signature
+/// against the provided RSA public key (modulus + exponent).
 ///
-/// When fully implemented, this would verify OTS map signatures against
-/// the calibration data's SHA-256 hash using the vendor's public key.
-///
-/// # Current Status
-///
-/// **Not implemented.** Full RSA verification requires:
-/// 1. The vendor's public key (modulus + exponent).
-/// 2. A crypto library for modular exponentiation.
-///
-/// Current behavior:
-/// - Returns `NotPresent` if no signature is provided.
-/// - Returns `Unsupported` for actual signature data (pending crypto lib integration).
-///
-/// Custom/tuner maps skip this check entirely.
+/// Returns `NotPresent` if no signature is provided (custom/tuner maps),
+/// `Valid` if verification succeeds, `Invalid` if it fails, or
+/// `Unsupported` if the key material is malformed.
 pub fn verify_rsa_signature(
-    _calibration_data: &[u8],
+    calibration_data: &[u8],
     signature: Option<&RsaSignature>,
 ) -> SignatureVerifyResult {
-    match signature {
-        None => SignatureVerifyResult::NotPresent,
-        Some(_sig) => {
-            // TODO: Integrate a lightweight RSA verification library.
-            // The verification would:
-            // 1. Compute SHA-256 of calibration_data.
-            // 2. RSA-verify: signature^exponent mod modulus == PKCS1-padded-hash.
-            //
-            // For now, we report Unsupported since we don't have the vendor's
-            // public key or a crypto dependency.
-            SignatureVerifyResult::Unsupported
-        }
+    use rsa::Pkcs1v15Sign;
+    use sha2::Digest;
+
+    let sig = match signature {
+        None => return SignatureVerifyResult::NotPresent,
+        Some(s) => s,
+    };
+
+    if sig.signature.is_empty() || sig.modulus.is_empty() {
+        return SignatureVerifyResult::Unsupported;
+    }
+
+    let n = rsa::BigUint::from_bytes_be(&sig.modulus);
+    let e = rsa::BigUint::from(sig.exponent);
+
+    let pub_key = match rsa::RsaPublicKey::new(n, e) {
+        Ok(k) => k,
+        Err(_) => return SignatureVerifyResult::Unsupported,
+    };
+
+    let hash = sha2::Sha256::digest(calibration_data);
+    let scheme = Pkcs1v15Sign::new::<sha2::Sha256>();
+
+    match pub_key.verify(scheme, &hash, &sig.signature) {
+        Ok(()) => SignatureVerifyResult::Valid,
+        Err(_) => SignatureVerifyResult::Invalid,
     }
 }
 
@@ -1026,7 +1030,7 @@ mod tests {
     }
 
     #[test]
-    fn verify_rsa_with_signature_unsupported() {
+    fn verify_rsa_with_invalid_key_material() {
         let data = vec![0u8; 100];
         let sig = RsaSignature {
             signature: vec![0xAB; 256],
@@ -1034,7 +1038,73 @@ mod tests {
             exponent: 65537,
         };
         let result = verify_rsa_signature(&data, Some(&sig));
-        assert_eq!(result, SignatureVerifyResult::Unsupported);
+        // Garbage modulus can't form a valid RSA key
+        assert!(
+            result == SignatureVerifyResult::Unsupported || result == SignatureVerifyResult::Invalid,
+            "expected Unsupported or Invalid for garbage key, got: {result}"
+        );
+    }
+
+    #[test]
+    fn verify_rsa_empty_signature_unsupported() {
+        let data = vec![0u8; 100];
+        let sig = RsaSignature {
+            signature: vec![],
+            modulus: vec![0x01; 256],
+            exponent: 65537,
+        };
+        assert_eq!(verify_rsa_signature(&data, Some(&sig)), SignatureVerifyResult::Unsupported);
+    }
+
+    #[test]
+    fn verify_rsa_valid_signature() {
+        use rsa::traits::PublicKeyParts;
+        use rsa::Pkcs1v15Sign;
+        use sha2::Digest;
+
+        let mut rng = rsa::rand_core::OsRng;
+        let priv_key = rsa::RsaPrivateKey::new(&mut rng, 2048).unwrap();
+        let pub_key = priv_key.to_public_key();
+
+        let cal_data = b"test calibration data for RSA verification";
+        let hash = sha2::Sha256::digest(cal_data);
+        let scheme = Pkcs1v15Sign::new::<sha2::Sha256>();
+        let raw_sig = priv_key.sign(scheme, &hash).unwrap();
+
+        let n_bytes = pub_key.n().to_bytes_be();
+        let sig = RsaSignature {
+            signature: raw_sig,
+            modulus: n_bytes,
+            exponent: 65537,
+        };
+
+        assert_eq!(verify_rsa_signature(cal_data, Some(&sig)), SignatureVerifyResult::Valid);
+    }
+
+    #[test]
+    fn verify_rsa_tampered_data_invalid() {
+        use rsa::traits::PublicKeyParts;
+        use rsa::Pkcs1v15Sign;
+        use sha2::Digest;
+
+        let mut rng = rsa::rand_core::OsRng;
+        let priv_key = rsa::RsaPrivateKey::new(&mut rng, 2048).unwrap();
+        let pub_key = priv_key.to_public_key();
+
+        let cal_data = b"original calibration data";
+        let hash = sha2::Sha256::digest(cal_data);
+        let scheme = Pkcs1v15Sign::new::<sha2::Sha256>();
+        let raw_sig = priv_key.sign(scheme, &hash).unwrap();
+
+        let n_bytes = pub_key.n().to_bytes_be();
+        let sig = RsaSignature {
+            signature: raw_sig,
+            modulus: n_bytes,
+            exponent: 65537,
+        };
+
+        let tampered = b"tampered calibration data!";
+        assert_eq!(verify_rsa_signature(tampered, Some(&sig)), SignatureVerifyResult::Invalid);
     }
 
     #[test]

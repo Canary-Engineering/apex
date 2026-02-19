@@ -247,12 +247,12 @@ pub enum BurbleLevel {
 /// Exhaust flap control modes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ExhaustFlapMode {
-    /// Stock behavior — ECU controls flap based on load/RPM.
+    /// Stock behavior -- ECU controls flap based on load/RPM.
     Stock,
-    /// Sport mode — flap open in sport/sport+ drive modes.
-    SportOpen,
-    /// Always open — flap permanently open.
-    AlwaysOpen,
+    /// Force closed -- flap permanently closed regardless of drive mode.
+    ForceClosed,
+    /// Force open -- flap permanently open regardless of drive mode.
+    ForceOpen,
 }
 
 /// Antilag modes.

@@ -20,9 +20,11 @@ dangerous-unlock-ops = ["dangerous-bootloader-write"]
 
 [dependencies]
 apex-common.workspace = true
+apex-compress.workspace = true
 apex-transport.workspace = true
 apex-uds.workspace = true
 apex-tune-format.workspace = true
+apex-xdf.workspace = true
 tokio.workspace = true
 serde.workspace = true
 serde_json.workspace = true

@@ -99,6 +99,15 @@ impl EcuType {
         matches!(self, Self::Mg1 | Self::Md1)
     }
 
+    /// Whether this ECU supports NRV2B compressed data transfers.
+    ///
+    /// MG1 and MD1 ECUs accept NRV2B-compressed data in TransferData (0x36),
+    /// reducing OBD transfer time. MSD80/81 and MEVD17.2 use uncompressed
+    /// transfers.
+    pub fn supports_compressed_transfer(&self) -> bool {
+        matches!(self, Self::Mg1 | Self::Md1)
+    }
+
     /// Get the memory map for this ECU type.
     pub fn memory_map(&self) -> EcuMemoryMap {
         match self {
@@ -239,11 +248,13 @@ impl std::fmt::Display for DiagProtocol {
 pub struct MemorySector {
     /// Human-readable sector name.
     pub name: &'static str,
-    /// UDS logical start address for this sector.
+    /// Flash offset for this sector (relative to `flash_start`, NOT a UDS address).
     ///
-    /// This value is sent directly to `RequestDownload (0x34)` /
-    /// `RequestUpload (0x35)`. It is a bootloader-defined logical address,
-    /// NOT a physical processor address or a binary file offset.
+    /// To get the UDS address for `RequestDownload (0x34)` / `RequestUpload (0x35)`,
+    /// add [`PFLASH_BASE`]: `uds_address = PFLASH_BASE + start`.
+    ///
+    /// This is a linear flash offset matching the firmware binary file layout,
+    /// NOT a physical processor address or a UDS logical address.
     pub start: u32,
     /// Size of the sector in bytes.
     pub size: u32,
@@ -252,6 +263,17 @@ pub struct MemorySector {
     /// Protected sectors include the bootloader and program code. The
     /// calibration sector is typically writable after security access.
     pub protected: bool,
+}
+
+impl MemorySector {
+    /// Compute the UDS address for this sector.
+    ///
+    /// UDS `RequestDownload` and `RequestUpload` expect addresses in the
+    /// `0x80xxxxxx` range (TriCore PFlash cached mirror). This adds
+    /// [`PFLASH_BASE`] to the flash offset.
+    pub const fn uds_address(&self) -> u32 {
+        PFLASH_BASE + self.start
+    }
 }
 
 /// ECU flash memory layout and communication parameters.
@@ -290,6 +312,68 @@ impl EcuMemoryMap {
     }
 
     /// Get the program sector.
+    pub fn program_sector(&self) -> Option<&MemorySector> {
+        self.sectors.iter().find(|s| s.name == "Program")
+    }
+
+    /// Create a runtime-adjusted memory map with the actual `cal_start` offset.
+    ///
+    /// The static memory maps use *typical* cal_start values, but the real
+    /// cal_start varies per ROM software version. This method creates an
+    /// `OwnedEcuMemoryMap` with the calibration sector adjusted to start at
+    /// `cal_start_offset` and extend to `flash_end` (= `flash_start + flash_size`).
+    ///
+    /// `cal_start_offset` is a flash offset (NOT a PFlash address). If you have
+    /// a PFlash address like `0x80200000`, subtract [`PFLASH_BASE`] first.
+    pub fn with_cal_start(&self, cal_start_offset: u32) -> OwnedEcuMemoryMap {
+        let flash_end = self.flash_start + self.flash_size;
+        let cal_size = flash_end.saturating_sub(cal_start_offset);
+
+        let mut sectors = Vec::new();
+        if let Some(bl) = self.bootloader_sector() {
+            sectors.push(*bl);
+        }
+        sectors.push(MemorySector {
+            name: "Calibration",
+            start: cal_start_offset,
+            size: cal_size,
+            protected: false,
+        });
+
+        OwnedEcuMemoryMap {
+            flash_start: self.flash_start,
+            flash_size: self.flash_size,
+            block_size: self.block_size,
+            transfer_size: self.transfer_size,
+            erase_required: self.erase_required,
+            sectors,
+        }
+    }
+}
+
+/// Owned variant of [`EcuMemoryMap`] with heap-allocated sectors.
+///
+/// Created by [`EcuMemoryMap::with_cal_start`] for runtime-adjusted memory
+/// maps. Provides the same accessor API as `EcuMemoryMap`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OwnedEcuMemoryMap {
+    pub flash_start: u32,
+    pub flash_size: u32,
+    pub block_size: u32,
+    pub transfer_size: u32,
+    pub erase_required: bool,
+    pub sectors: Vec<MemorySector>,
+}
+
+impl OwnedEcuMemoryMap {
+    pub fn calibration_sector(&self) -> Option<&MemorySector> {
+        self.sectors.iter().find(|s| !s.protected)
+    }
+
+    pub fn bootloader_sector(&self) -> Option<&MemorySector> {
+        self.sectors.iter().find(|s| s.name == "Bootloader")
+    }
+
     pub fn program_sector(&self) -> Option<&MemorySector> {
         self.sectors.iter().find(|s| s.name == "Program")
     }
@@ -516,6 +600,79 @@ pub mod routines {
     pub const CHECK_PROGRAMMING_INTEGRITY: u16 = 0xFF03;
 }
 
+// ---------------------------------------------------------------------------
+// Runtime cal_start determination
+// ---------------------------------------------------------------------------
+
+/// How the calibration start address was determined.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CalStartSource {
+    /// Extracted from the ERCOSEK DEADBEEF header in the firmware binary.
+    Ercosek,
+    /// Matched against the ROM database by ECU ID.
+    RomDatabase,
+    /// Fell back to the static memory map default for the ECU type.
+    MemoryMapDefault,
+}
+
+impl std::fmt::Display for CalStartSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Ercosek => write!(f, "ERCOSEK DEADBEEF header"),
+            Self::RomDatabase => write!(f, "ROM database lookup"),
+            Self::MemoryMapDefault => write!(f, "memory map default"),
+        }
+    }
+}
+
+/// Result of runtime calibration start address determination.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CalStartInfo {
+    /// Flash offset of the calibration start (NOT a PFlash address).
+    pub cal_start_offset: u32,
+    /// How this value was determined.
+    pub source: CalStartSource,
+    /// PFlash address (= `PFLASH_BASE + cal_start_offset`), for UDS calls.
+    pub pflash_address: u32,
+}
+
+/// Determine the calibration start address from a firmware binary.
+///
+/// Priority cascade:
+/// 1. **ERCOSEK DEADBEEF header** -- scans the firmware for the self-describing
+///    checksum table header, which contains the cal_start as a PFlash address.
+///    This is the most authoritative source because it comes directly from the
+///    firmware itself.
+/// 2. **Memory map default** -- falls back to the static `EcuMemoryMap`
+///    calibration sector start for this ECU type.
+///
+/// The ROM database lookup (priority 2 in the full cascade) is handled
+/// separately via [`crate::rom_db::lookup`] since it requires `EcuId`,
+/// not just firmware bytes.
+pub fn determine_cal_start(firmware: &[u8], ecu_type: EcuType) -> CalStartInfo {
+    if let (Some(pflash_addr), _) = crate::checksum::extract_cal_start_from_deadbeef(firmware) {
+        if let Some(offset) = crate::checksum::pflash_to_offset(pflash_addr) {
+            return CalStartInfo {
+                cal_start_offset: offset as u32,
+                source: CalStartSource::Ercosek,
+                pflash_address: pflash_addr,
+            };
+        }
+    }
+
+    let map = ecu_type.memory_map();
+    let default_offset = map
+        .calibration_sector()
+        .map(|s| s.start)
+        .unwrap_or(0x13_0000);
+
+    CalStartInfo {
+        cal_start_offset: default_offset,
+        source: CalStartSource::MemoryMapDefault,
+        pflash_address: PFLASH_BASE + default_offset,
+    }
+}
+
 /// BMW-specific UDS Data Identifiers (DIDs).
 pub mod dids {
     /// ECU Spare Part Number.
@@ -731,5 +888,37 @@ mod tests {
     #[test]
     fn dids_vin_is_standard() {
         assert_eq!(dids::VIN, 0xF190);
+    }
+
+    #[test]
+    fn with_cal_start_adjusts_calibration_sector() {
+        let map = MG1_MEMORY_MAP;
+        let adjusted = map.with_cal_start(0x20_0000);
+        let cal = adjusted.calibration_sector().unwrap();
+        assert_eq!(cal.start, 0x20_0000);
+        assert_eq!(cal.size, MG1_FLASH_EXTENT - 0x20_0000);
+        assert!(!cal.protected);
+        assert!(adjusted.bootloader_sector().is_some());
+    }
+
+    #[test]
+    fn determine_cal_start_from_deadbeef() {
+        let mut firmware = vec![0u8; 64];
+        firmware[0..4].copy_from_slice(&crate::checksum::ERCOSEK_SENTINEL.to_le_bytes());
+        firmware[32..36].copy_from_slice(&0x0015_FC04u32.to_le_bytes());
+        firmware[36..40].copy_from_slice(&0x8020_0000u32.to_le_bytes());
+
+        let info = determine_cal_start(&firmware, EcuType::Mg1);
+        assert_eq!(info.cal_start_offset, 0x20_0000);
+        assert_eq!(info.source, CalStartSource::Ercosek);
+        assert_eq!(info.pflash_address, 0x8020_0000);
+    }
+
+    #[test]
+    fn determine_cal_start_fallback_to_default() {
+        let firmware = vec![0u8; 64];
+        let info = determine_cal_start(&firmware, EcuType::Mg1);
+        assert_eq!(info.cal_start_offset, 0x13_0000);
+        assert_eq!(info.source, CalStartSource::MemoryMapDefault);
     }
 }

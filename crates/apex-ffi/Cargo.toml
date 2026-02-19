@@ -1,0 +1,30 @@
+[package]
+name = "apex-ffi"
+description = "C ABI exports for apex core library -- consumed by Android JNI bridge"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[lib]
+crate-type = ["cdylib", "staticlib"]
+
+[dependencies]
+apex-common.workspace = true
+apex-transport.workspace = true
+apex-uds.workspace = true
+apex-flash.workspace = true
+apex-backup.workspace = true
+apex-metrics.workspace = true
+apex-adapter.workspace = true
+apex-xdf.workspace = true
+apex-compress.workspace = true
+apex-tune-format.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread"] }
+serde.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+
+[target.'cfg(target_os = "android")'.dependencies]
+jni = "0.21"

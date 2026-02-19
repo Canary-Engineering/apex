@@ -36,7 +36,10 @@ pub mod unlock;
 pub use adaptation::{AdaptationResetConfig, AdaptationResetResult, AdaptationType};
 pub use ecu::{EcuId, EngineFamily, Platform, RomInfo};
 pub use ecu_status::EcuStatus;
-pub use ecu_type::{DiagProtocol, EcuMemoryMap, EcuSubVariant, EcuType, MemorySector};
+pub use ecu_type::{
+    CalStartInfo, CalStartSource, DiagProtocol, EcuMemoryMap, EcuSubVariant, EcuType,
+    MemorySector, OwnedEcuMemoryMap, determine_cal_start,
+};
 pub use error::CanaryError;
 pub use sgbm::{
     detect_ecu_subvariant, parse_sgbm_headers, FirmwareFormat, SgbmAnalysis, SgbmBlock,

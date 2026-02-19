@@ -10,6 +10,9 @@ members = [
     "crates/apex-metrics",
     "crates/apex-tune-format",
     "crates/apex-test-utils",
+    "crates/apex-xdf",
+    "crates/apex-compress",
+    "crates/apex-ffi",
 ]
 
 [workspace.package]
@@ -37,6 +40,10 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 # Byte manipulation
 bytes = "1"
 
+# Cryptography (RSA signature verification for OTS tune maps)
+rsa = "0.9"
+sha2 = { version = "0.10", features = ["oid"] }
+
 # Time
 chrono = { version = "0.4", features = ["serde"] }
 
@@ -60,3 +67,6 @@ apex-backup = { path = "crates/apex-backup" }
 apex-metrics = { path = "crates/apex-metrics" }
 apex-tune-format = { path = "crates/apex-tune-format" }
 apex-test-utils = { path = "crates/apex-test-utils" }
+apex-xdf = { path = "crates/apex-xdf" }
+apex-compress = { path = "crates/apex-compress" }
+apex-ffi = { path = "crates/apex-ffi" }

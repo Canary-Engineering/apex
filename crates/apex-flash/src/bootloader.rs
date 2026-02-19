@@ -22,7 +22,10 @@
 //! - `OPS_WIP_VALIDATING_BTLD` — Validating bootloader
 //! - `OPS_WIP_COPYING_BTLD` — Copying bootloader
 
-use apex_common::{CanaryError, EcuId, EcuType, ProgressCallback, ProgressEvent, ProgressPhase};
+use apex_common::{
+    ecu_type::PFLASH_BASE, CanaryError, EcuId, EcuType, ProgressCallback, ProgressEvent,
+    ProgressPhase,
+};
 use apex_transport::Transport;
 use serde::{Deserialize, Serialize};
 
@@ -91,7 +94,8 @@ pub async fn read_bootloader<T: Transport>(
         });
     }
 
-    let ecu_max_payload = uds.request_upload(bl.start, bl.size).await?;
+    let uds_addr = PFLASH_BASE + bl.start;
+    let ecu_max_payload = uds.request_upload(uds_addr, bl.size).await?;
 
     // Clamp to our map's known-safe transfer size.
     let transfer_size = (map.transfer_size as usize).min(ecu_max_payload);
@@ -180,11 +184,12 @@ pub async fn write_bootloader<T: Transport>(
     }
 
     // Erase bootloader sector
+    let uds_addr = PFLASH_BASE + bl.start;
     let erase_params = vec![
-        (bl.start >> 24) as u8,
-        (bl.start >> 16) as u8,
-        (bl.start >> 8) as u8,
-        bl.start as u8,
+        (uds_addr >> 24) as u8,
+        (uds_addr >> 16) as u8,
+        (uds_addr >> 8) as u8,
+        uds_addr as u8,
         (bl.size >> 24) as u8,
         (bl.size >> 16) as u8,
         (bl.size >> 8) as u8,
@@ -197,7 +202,7 @@ pub async fn write_bootloader<T: Transport>(
     .await?;
 
     // Request download to bootloader area
-    let ecu_max_payload = uds.request_download(bl.start, bl.size, 0x00).await?;
+    let ecu_max_payload = uds.request_download(uds_addr, bl.size, 0x00).await?;
 
     let transfer_size = (map.transfer_size as usize).min(ecu_max_payload);
     if transfer_size == 0 {

@@ -259,7 +259,17 @@ pub fn script_successful_flash_for_write(
     let map = ecu_type.memory_map();
     let size = expected_write_size(engine_family, write_type);
     let transfer_size = map.transfer_size as usize;
-    let total_blocks = size.div_ceil(transfer_size);
+
+    // MG1/MD1 ECUs compress data before transfer — compute actual transfer size
+    let actual_transfer_size = if ecu_type.supports_compressed_transfer() {
+        let dummy_data = vec![0u8; size];
+        apex_compress::compress(&dummy_data)
+            .map(|c| c.len())
+            .unwrap_or(size)
+    } else {
+        size
+    };
+    let total_blocks = actual_transfer_size.div_ceil(transfer_size);
 
     // DiagnosticSessionControl positive response (0x50 + sub)
     mock.push_ok(&[0x50, 0x02]);
@@ -299,7 +309,16 @@ pub fn script_successful_flash_resume_for_write(
     let map = ecu_type.memory_map();
     let size = expected_write_size(engine_family, write_type);
     let transfer_size = map.transfer_size as usize;
-    let total_blocks = size.div_ceil(transfer_size);
+
+    let actual_transfer_size = if ecu_type.supports_compressed_transfer() {
+        let dummy_data = vec![0u8; size];
+        apex_compress::compress(&dummy_data)
+            .map(|c| c.len())
+            .unwrap_or(size)
+    } else {
+        size
+    };
+    let total_blocks = actual_transfer_size.div_ceil(transfer_size);
 
     // DiagnosticSessionControl positive response
     mock.push_ok(&[0x50, 0x02]);
@@ -370,9 +389,18 @@ pub fn expected_flash_trace(
     let ecu_type = EcuType::from_engine_family(engine_family);
     let map = ecu_type.memory_map();
     let cal = map.calibration_sector().expect("no calibration sector");
-    let size = expected_write_size(engine_family, write_type) as u32;
-    let start = cal.start;
-    let total_blocks = (size as usize).div_ceil(map.transfer_size as usize);
+    let uncompressed_size = expected_write_size(engine_family, write_type);
+    let uds_addr = cal.uds_address();
+
+    let download_size = if ecu_type.supports_compressed_transfer() {
+        let dummy_data = vec![0u8; uncompressed_size];
+        apex_compress::compress(&dummy_data)
+            .map(|c| c.len() as u32)
+            .unwrap_or(uncompressed_size as u32)
+    } else {
+        uncompressed_size as u32
+    };
+    let total_blocks = (download_size as usize).div_ceil(map.transfer_size as usize);
 
     let mut steps = vec![
         "10:02".to_string(),
@@ -383,9 +411,8 @@ pub fn expected_flash_trace(
             (apex_common::ecu_type::routines::ERASE_MEMORY >> 8) as u8,
             apex_common::ecu_type::routines::ERASE_MEMORY as u8
         ),
-        format!("34:{start:08X}:{size:08X}"),
+        format!("34:{uds_addr:08X}:{download_size:08X}"),
     ];
-    // Keep MSRV at workspace `rust-version` (1.75): `repeat_n` is newer.
     for _ in 0..total_blocks {
         steps.push("36".to_string());
     }
