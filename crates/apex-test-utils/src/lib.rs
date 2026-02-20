@@ -79,7 +79,7 @@ impl MockTransport {
 
     /// Push a scripted response (consumed FIFO on next `send_receive`).
     pub fn push_response(&self, response: Result<Bytes, CanaryError>) {
-        self.inner.lock().unwrap().responses.push(response);
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).responses.push(response);
     }
 
     /// Push a positive UDS response from raw bytes.
@@ -106,22 +106,22 @@ impl MockTransport {
 
     /// Get a clone of all recorded requests.
     pub fn requests(&self) -> Vec<Bytes> {
-        self.inner.lock().unwrap().requests.clone()
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).requests.clone()
     }
 
     /// Get the number of recorded requests.
     pub fn request_count(&self) -> usize {
-        self.inner.lock().unwrap().requests.len()
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).requests.len()
     }
 
     /// Get the number of remaining scripted responses.
     pub fn remaining_responses(&self) -> usize {
-        self.inner.lock().unwrap().responses.len()
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).responses.len()
     }
 
     /// Force the mock into connected or disconnected state.
     pub fn set_connected(&self, connected: bool) {
-        self.inner.lock().unwrap().connected = connected;
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).connected = connected;
     }
 }
 
@@ -133,22 +133,22 @@ impl Default for MockTransport {
 
 impl Transport for MockTransport {
     async fn discover(&self) -> Result<Vec<AdapterInfo>, CanaryError> {
-        let state = self.inner.lock().unwrap();
+        let state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         Ok(vec![state.adapter_info.clone()])
     }
 
     async fn connect(&mut self) -> Result<(), CanaryError> {
-        self.inner.lock().unwrap().connected = true;
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).connected = true;
         Ok(())
     }
 
     async fn disconnect(&mut self) -> Result<(), CanaryError> {
-        self.inner.lock().unwrap().connected = false;
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).connected = false;
         Ok(())
     }
 
     fn is_connected(&self) -> bool {
-        self.inner.lock().unwrap().connected
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).connected
     }
 
     async fn send_receive(
@@ -156,7 +156,7 @@ impl Transport for MockTransport {
         request: &Bytes,
         _timeout: Duration,
     ) -> Result<Bytes, CanaryError> {
-        let mut state = self.inner.lock().unwrap();
+        let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         state.requests.push(request.clone());
         if state.responses.is_empty() {
             return Err(CanaryError::Timeout { timeout_ms: 5000 });
@@ -165,12 +165,12 @@ impl Transport for MockTransport {
     }
 
     async fn send(&self, request: &Bytes) -> Result<(), CanaryError> {
-        self.inner.lock().unwrap().requests.push(request.clone());
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).requests.push(request.clone());
         Ok(())
     }
 
     async fn receive(&self, _timeout: Duration) -> Result<Bytes, CanaryError> {
-        let mut state = self.inner.lock().unwrap();
+        let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if state.responses.is_empty() {
             return Err(CanaryError::Timeout { timeout_ms: 5000 });
         }
@@ -482,12 +482,12 @@ impl TestProgressCallback {
 
     /// Get a clone of all recorded progress events.
     pub fn events(&self) -> Vec<ProgressEvent> {
-        self.events.lock().unwrap().clone()
+        self.events.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     /// Get the number of recorded events.
     pub fn event_count(&self) -> usize {
-        self.events.lock().unwrap().len()
+        self.events.lock().unwrap_or_else(|e| e.into_inner()).len()
     }
 }
 
@@ -499,6 +499,6 @@ impl Default for TestProgressCallback {
 
 impl ProgressCallback for TestProgressCallback {
     fn on_progress(&self, event: ProgressEvent) {
-        self.events.lock().unwrap().push(event);
+        self.events.lock().unwrap_or_else(|e| e.into_inner()).push(event);
     }
 }

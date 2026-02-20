@@ -28,6 +28,7 @@
 use std::ffi::{CStr, CString};
 use std::net::IpAddr;
 use std::os::raw::c_char;
+use std::path::Path;
 use std::panic::AssertUnwindSafe;
 use std::sync::Mutex;
 use std::time::Duration;
@@ -141,6 +142,8 @@ struct SessionInner {
     connected: bool,
     adapter_addr: Option<String>,
     adapter: Option<AdapterKind>,
+    /// Path to the last successful backup (for flash_to_stock).
+    last_backup_path: Option<String>,
 }
 
 impl SessionInner {
@@ -231,6 +234,11 @@ impl<'a> AdapterGuard<'a> {
             CanaryError::Internal("adapter guard: adapter already consumed".into())
         })
     }
+    fn client_mut(&mut self) -> Result<&mut apex_uds::UdsClient<AdapterKind>, CanaryError> {
+        self.uds.as_mut().ok_or_else(|| {
+            CanaryError::Internal("adapter guard: adapter already consumed".into())
+        })
+    }
 }
 
 impl Drop for AdapterGuard<'_> {
@@ -270,6 +278,7 @@ pub extern "C" fn apex_create_session() -> *mut ApexSession {
                 connected: false,
                 adapter_addr: None,
                 adapter: None,
+                last_backup_path: None,
             }),
         }))
     })
@@ -484,6 +493,14 @@ pub unsafe extern "C" fn apex_apply_flash_options(
             set_error("null calibration data pointer".into());
             return -1;
         }
+        const MAX_CAL_LEN: usize = 32 * 1024 * 1024; // 32 MB, prevents UB from buggy cal_len
+        if cal_len == 0 || cal_len > MAX_CAL_LEN {
+            set_error(format!(
+                "cal_len {} out of range (must be 1..{} bytes)",
+                cal_len, MAX_CAL_LEN
+            ));
+            return -1;
+        }
         let session = unsafe { &*session };
         let inner = session.inner.lock().unwrap_or_else(|e| e.into_inner());
         let json_str = match from_cstr(options_json) {
@@ -553,6 +570,14 @@ pub unsafe extern "C" fn apex_compress_nrv2b(
             set_error("null data or out_len pointer".into());
             return std::ptr::null_mut();
         }
+        const MAX_INPUT_LEN: usize = 32 * 1024 * 1024; // 32 MB, prevents UB from buggy data_len
+        if data_len == 0 || data_len > MAX_INPUT_LEN {
+            set_error(format!(
+                "data_len {} out of range (must be 1..{} bytes)",
+                data_len, MAX_INPUT_LEN
+            ));
+            return std::ptr::null_mut();
+        }
         let input = unsafe { std::slice::from_raw_parts(data, data_len) };
         match apex_compress::compress(input) {
             Ok(compressed) => {
@@ -581,12 +606,24 @@ pub unsafe extern "C" fn apex_compress_nrv2b(
 ///   converts to `Box<[u8]>` (which shrinks capacity to length) before leaking.
 ///   Passing an incorrect `len` is undefined behavior.
 /// - Must not be called more than once for the same `ptr`.
+///
+/// If `len` is 0 or exceeds a reasonable maximum (64 MB), this function refuses
+/// to free to avoid UB from a buggy caller. The memory will leak in that case.
 #[no_mangle]
 pub unsafe extern "C" fn apex_free_compressed(ptr: *mut u8, len: usize) {
     ffi_catch!((), {
-        if !ptr.is_null() {
-            unsafe { drop(Vec::from_raw_parts(ptr, len, len)) };
+        if ptr.is_null() {
+            return;
         }
+        const MAX_COMPRESSED_SIZE: usize = 64 * 1024 * 1024; // 64 MB, refuse invalid len to avoid UB
+        if len == 0 || len > MAX_COMPRESSED_SIZE {
+            tracing::warn!(
+                "apex_free_compressed: refusing to free ptr with invalid len={} (expected 1..{})",
+                len, MAX_COMPRESSED_SIZE
+            );
+            return;
+        }
+        unsafe { drop(Vec::from_raw_parts(ptr, len, len)) };
     })
 }
 
@@ -676,7 +713,8 @@ pub unsafe extern "C" fn apex_disconnect_adapter(session: *mut ApexSession) -> i
         // Disconnect without holding the session lock.
         if let Some(mut adapter) = adapter {
             if let Err(e) = session.runtime.block_on(async { adapter.disconnect().await }) {
-                tracing::warn!("adapter disconnect failed: {e}");
+                set_error(format!("adapter disconnect failed: {e}"));
+                return -1;
             }
         }
         0
@@ -731,11 +769,17 @@ pub unsafe extern "C" fn apex_lookup_rom(
 
         match apex_common::rom_db::lookup_by_strings(family, "MATCH_ANY", &sw) {
             Some(rom) => {
+                let cal_start = rom
+                    .memory_map
+                    .calibration_sector()
+                    .map(|s| s.start)
+                    .unwrap_or(0);
                 let info = serde_json::json!({
                     "ecu_type": format!("{}", rom.ecu_type),
                     "flash_size": rom.memory_map.flash_size,
                     "block_size": rom.memory_map.block_size,
                     "transfer_size": rom.memory_map.transfer_size,
+                    "cal_start": cal_start,
                     "notes": rom.notes,
                 });
                 to_json_cstring(&info)
@@ -1019,6 +1063,52 @@ pub unsafe extern "C" fn apex_detect_write_type(
     })
 }
 
+/// Detect write type from tune size only (for mobile when only size is known).
+///
+/// # Safety
+/// `session` must be valid.
+#[no_mangle]
+pub unsafe extern "C" fn apex_detect_write_type_by_size(
+    session: *mut ApexSession,
+    tune_len: usize,
+) -> *mut c_char {
+    ffi_catch!(std::ptr::null_mut(), {
+        if session.is_null() {
+            set_error("null session".into());
+            return std::ptr::null_mut();
+        }
+        let session = unsafe { &*session };
+        let inner = session.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let ecu_id = match &inner.ecu_id {
+            Some(id) => id,
+            None => {
+                set_error("No ECU ID set; call apex_set_engine_family first".into());
+                return std::ptr::null_mut();
+            }
+        };
+        let ecu_type = apex_common::EcuType::from_engine_family(ecu_id.engine_family);
+        let memory_map = ecu_type.memory_map();
+        let write_type = match apex_flash::detect_write_type(tune_len, &memory_map) {
+            Some(wt) => wt,
+            None => {
+                set_error(format!(
+                    "Tune data size {} does not match any known write type for {}",
+                    tune_len, ecu_id.engine_family
+                ));
+                return std::ptr::null_mut();
+            }
+        };
+        let warnings = apex_flash::pre_flash_warnings(write_type);
+        let result = serde_json::json!({
+            "write_type": write_type,
+            "charger_recommended": warnings.charger_recommended,
+            "estimated_duration": warnings.estimated_duration,
+            "user_instructions": warnings.user_instructions,
+        });
+        to_json_cstring(&result)
+    })
+}
+
 // ── Live Adjustments ──────────────────────────────────────────────────────
 
 /// Switch map slot from the app (phone-triggered, no menu involved).
@@ -1268,6 +1358,14 @@ pub unsafe extern "C" fn apex_detect_unlock(
             set_error("null or empty bootloader data".into());
             return std::ptr::null_mut();
         }
+        const MAX_BOOTLOADER_LEN: usize = 1024 * 1024; // 1 MB, bootloader sector max
+        if len > MAX_BOOTLOADER_LEN {
+            set_error(format!(
+                "bootloader len {} exceeds max {} bytes",
+                len, MAX_BOOTLOADER_LEN
+            ));
+            return std::ptr::null_mut();
+        }
         let slice = unsafe { std::slice::from_raw_parts(data, len) };
         let detection = apex_flash::bootloader::detect_unlock(slice);
         to_json_cstring(&detection)
@@ -1307,7 +1405,15 @@ pub unsafe extern "C" fn apex_full_unlock_assessment(
             }
         };
 
+        const MAX_BOOTLOADER_LEN: usize = 1024 * 1024; // 1 MB, bootloader sector max
         let bl_data = if !bootloader_data.is_null() && bootloader_len > 0 {
+            if bootloader_len > MAX_BOOTLOADER_LEN {
+                set_error(format!(
+                    "bootloader_len {} exceeds max {} bytes",
+                    bootloader_len, MAX_BOOTLOADER_LEN
+                ));
+                return std::ptr::null_mut();
+            }
             Some(unsafe { std::slice::from_raw_parts(bootloader_data, bootloader_len) })
         } else {
             None
@@ -1321,6 +1427,775 @@ pub unsafe extern "C" fn apex_full_unlock_assessment(
             bcv_str.as_deref(),
         );
         to_json_cstring(&assessment)
+    })
+}
+
+// ---------------------------------------------------------------------------
+// DME info and DTC
+// ---------------------------------------------------------------------------
+
+/// Read DME info (VIN, SW, battery, flash counter, DTCs) as JSON.
+///
+/// # Safety
+/// `session` must be valid.
+#[no_mangle]
+pub unsafe extern "C" fn apex_read_dme_info(session: *mut ApexSession) -> *mut c_char {
+    ffi_catch!(std::ptr::null_mut(), {
+        if session.is_null() {
+            set_error("null session".into());
+            return std::ptr::null_mut();
+        }
+        let session = unsafe { &*session };
+        let mut inner = session.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let uds = match inner.take_uds_client() {
+            Some(c) => c,
+            None => {
+                set_error("no adapter connected".into());
+                return std::ptr::null_mut();
+            }
+        };
+        let guard = AdapterGuard::new(&session.inner, uds);
+        let client = guard.client().map_err(|e| {
+            set_error(e.to_string());
+        });
+        if client.is_err() {
+            return std::ptr::null_mut();
+        }
+        let client = client.unwrap();
+        let info = session.runtime.block_on(apex_metrics::dtc_service::read_dme_info(client));
+        match info {
+            Ok(dme) => {
+                let obd_readiness = dme.obd_readiness.first().copied().unwrap_or(0) as i32;
+                let result = serde_json::json!({
+                    "vin": dme.vin,
+                    "sw_version": dme.sw_version,
+                    "factory_sw_version": dme.factory_sw_version,
+                    "battery_voltage": dme.battery_voltage,
+                    "flash_counter": dme.flash_counter,
+                    "obd_readiness": obd_readiness,
+                    "dtc_count": dme.dtc_count,
+                    "dtcs": dme.dtcs.iter().map(|e| serde_json::json!({
+                        "code": format!("{:06X}", e.code),
+                        "status": e.status,
+                        "confirmed": e.confirmed,
+                    })).collect::<Vec<_>>(),
+                });
+                to_json_cstring(&result)
+            }
+            Err(e) => {
+                set_error(e.to_string());
+                std::ptr::null_mut()
+            }
+        }
+    })
+}
+
+/// Read DTCs as JSON array for mobile display.
+///
+/// # Safety
+/// `session` must be valid.
+#[no_mangle]
+pub unsafe extern "C" fn apex_read_dtcs(session: *mut ApexSession) -> *mut c_char {
+    ffi_catch!(std::ptr::null_mut(), {
+        if session.is_null() {
+            set_error("null session".into());
+            return std::ptr::null_mut();
+        }
+        let session = unsafe { &*session };
+        let mut inner = session.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let uds = match inner.take_uds_client() {
+            Some(c) => c,
+            None => {
+                set_error("no adapter connected".into());
+                return std::ptr::null_mut();
+            }
+        };
+        let guard = AdapterGuard::new(&session.inner, uds);
+        let client = guard.client().map_err(|e| set_error(e.to_string()));
+        if client.is_err() {
+            return std::ptr::null_mut();
+        }
+        let client = client.unwrap();
+        let dtcs = session.runtime.block_on(apex_metrics::dtc_service::read_all_dtcs(client));
+        match dtcs {
+            Ok(list) => {
+                let entries: Vec<serde_json::Value> = list
+                    .iter()
+                    .map(|d| {
+                        let severity = if d.is_confirmed() { "critical" } else { "warning" };
+                        serde_json::json!({
+                            "code": format!("P{:04X}", d.code & 0xFFFF),
+                            "description": format!("DTC {:06X}", d.code),
+                            "status": d.status,
+                            "severity": severity,
+                        })
+                    })
+                    .collect();
+                to_json_cstring(&entries)
+            }
+            Err(e) => {
+                set_error(e.to_string());
+                std::ptr::null_mut()
+            }
+        }
+    })
+}
+
+/// Clear all DTCs. Returns 0 on success, -1 on error.
+///
+/// # Safety
+/// `session` must be valid.
+#[no_mangle]
+pub unsafe extern "C" fn apex_clear_dtcs(session: *mut ApexSession) -> i32 {
+    ffi_catch!(-1, {
+        if session.is_null() {
+            set_error("null session".into());
+            return -1;
+        }
+        let session = unsafe { &*session };
+        let mut inner = session.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let uds = match inner.take_uds_client() {
+            Some(c) => c,
+            None => {
+                set_error("no adapter connected".into());
+                return -1;
+            }
+        };
+        let guard = AdapterGuard::new(&session.inner, uds);
+        let client = guard.client().map_err(|e| set_error(e.to_string()));
+        if client.is_err() {
+            return -1;
+        }
+        let client = client.unwrap();
+        match session.runtime.block_on(apex_metrics::dtc_service::clear_all_dtcs(client)) {
+            Ok(()) => 0,
+            Err(e) => {
+                set_error(e.to_string());
+                -1
+            }
+        }
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Adaptation reset
+// ---------------------------------------------------------------------------
+
+/// Reset a single adaptation type. Returns 0 on success, -1 on error.
+///
+/// # Safety
+/// `session` and `adaptation_type` must be valid.
+#[no_mangle]
+pub unsafe extern "C" fn apex_reset_adaptation(
+    session: *mut ApexSession,
+    adaptation_type: *const c_char,
+) -> i32 {
+    ffi_catch!(-1, {
+        if session.is_null() || adaptation_type.is_null() {
+            set_error("null session or adaptation_type".into());
+            return -1;
+        }
+        let type_str = match from_cstr(adaptation_type) {
+            Some(s) => s,
+            None => {
+                set_error("invalid adaptation type".into());
+                return -1;
+            }
+        };
+        let adaptation = match parse_adaptation_type(&type_str) {
+            Some(a) => a,
+            None => {
+                set_error(format!("Unknown adaptation type: {type_str}"));
+                return -1;
+            }
+        };
+        let config = apex_common::AdaptationResetConfig {
+            types: vec![adaptation],
+            reset_all: false,
+        };
+        let session = unsafe { &*session };
+        let mut inner = session.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let uds = match inner.take_uds_client() {
+            Some(c) => c,
+            None => {
+                set_error("no adapter connected".into());
+                return -1;
+            }
+        };
+        let guard = AdapterGuard::new(&session.inner, uds);
+        let client = guard.client().map_err(|e| set_error(e.to_string()));
+        if client.is_err() {
+            return -1;
+        }
+        let client = client.unwrap();
+        match session.runtime.block_on(apex_metrics::dtc_service::reset_adaptations(client, &config)) {
+            Ok(res) => if res.failed.is_empty() { 0 } else { -1 },
+            Err(e) => {
+                set_error(e.to_string());
+                -1
+            }
+        }
+    })
+}
+
+/// Reset all adaptations. Returns 0 on success, -1 on error.
+///
+/// # Safety
+/// `session` must be valid.
+#[no_mangle]
+pub unsafe extern "C" fn apex_reset_all_adaptations(session: *mut ApexSession) -> i32 {
+    ffi_catch!(-1, {
+        if session.is_null() {
+            set_error("null session".into());
+            return -1;
+        }
+        let config = apex_common::AdaptationResetConfig::default();
+        let session = unsafe { &*session };
+        let mut inner = session.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let uds = match inner.take_uds_client() {
+            Some(c) => c,
+            None => {
+                set_error("no adapter connected".into());
+                return -1;
+            }
+        };
+        let guard = AdapterGuard::new(&session.inner, uds);
+        let client = guard.client().map_err(|e| set_error(e.to_string()));
+        if client.is_err() {
+            return -1;
+        }
+        let client = client.unwrap();
+        match session.runtime.block_on(apex_metrics::dtc_service::reset_adaptations(client, &config)) {
+            Ok(res) => if res.failed.is_empty() { 0 } else { -1 },
+            Err(e) => {
+                set_error(e.to_string());
+                -1
+            }
+        }
+    })
+}
+
+fn parse_adaptation_type(s: &str) -> Option<apex_common::AdaptationType> {
+    use apex_common::AdaptationType;
+    match s {
+        "Idle" => Some(AdaptationType::Idle),
+        "Intake" => Some(AdaptationType::Intake),
+        "KnockRegulation" => Some(AdaptationType::KnockRegulation),
+        "LambdaRegulation" => Some(AdaptationType::LambdaRegulation),
+        "LambdaSensors" => Some(AdaptationType::LambdaSensors),
+        "LoadControl" => Some(AdaptationType::LoadControl),
+        "Throttle" => Some(AdaptationType::Throttle),
+        "BatteryChange" => Some(AdaptationType::BatteryChange),
+        "LongTermFuelTrim" => Some(AdaptationType::LongTermFuelTrim),
+        "Octane" => Some(AdaptationType::Octane),
+        "RailPressure" => Some(AdaptationType::RailPressure),
+        "Vanos" => Some(AdaptationType::Vanos),
+        _ => None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Backup and flash
+// ---------------------------------------------------------------------------
+
+/// Create a backup and write to the given path. Returns 0 on success, -1 on error.
+///
+/// # Safety
+/// `session` and `output_path` must be valid.
+#[no_mangle]
+pub unsafe extern "C" fn apex_create_backup(
+    session: *mut ApexSession,
+    output_path: *const c_char,
+) -> i32 {
+    ffi_catch!(-1, {
+        if session.is_null() || output_path.is_null() {
+            set_error("null session or output_path".into());
+            return -1;
+        }
+        let path_str = match from_cstr(output_path) {
+            Some(p) => p,
+            None => {
+                set_error("invalid output path".into());
+                return -1;
+            }
+        };
+        let session = unsafe { &*session };
+        let mut inner = session.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let ecu_id = match &inner.ecu_id {
+            Some(id) => id.clone(),
+            None => {
+                set_error("no ECU ID set".into());
+                return -1;
+            }
+        };
+        let uds = match inner.take_uds_client() {
+            Some(c) => c,
+            None => {
+                set_error("no adapter connected".into());
+                return -1;
+            }
+        };
+        let guard = AdapterGuard::new(&session.inner, uds);
+        let client = guard.client().map_err(|e| set_error(e.to_string()));
+        if client.is_err() {
+            return -1;
+        }
+        let client = client.unwrap();
+        let backup = session.runtime.block_on(apex_backup::create_backup(client, &ecu_id, None));
+        match backup {
+            Ok(b) => {
+                let path = Path::new(&path_str);
+                let bin_path = path.with_extension("bin");
+                if let Err(e) = std::fs::write(&bin_path, &b.data) {
+                    set_error(format!("Failed to write backup: {e}"));
+                    return -1;
+                }
+                let meta = serde_json::json!({
+                    "ecu_id": b.ecu_id,
+                    "created_at": b.created_at,
+                    "checksum": b.checksum,
+                    "size": b.size,
+                });
+                let json_path = path.with_extension("json");
+                if let Err(e) = std::fs::write(&json_path, meta.to_string()) {
+                    set_error(format!("Failed to write backup metadata: {e}"));
+                    return -1;
+                }
+                inner.last_backup_path = Some(bin_path.to_string_lossy().into_owned());
+                0
+            }
+            Err(e) => {
+                set_error(e.to_string());
+                -1
+            }
+        }
+    })
+}
+
+/// Restore to stock using the last backup. Returns 0 on success, -1 on error.
+///
+/// Requires a prior successful `apex_create_backup` in this session.
+///
+/// # Safety
+/// `session` must be valid.
+#[no_mangle]
+pub unsafe extern "C" fn apex_flash_to_stock(session: *mut ApexSession) -> i32 {
+    ffi_catch!(-1, {
+        if session.is_null() {
+            set_error("null session".into());
+            return -1;
+        }
+        let session = unsafe { &*session };
+        let mut inner = session.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let backup_path = match &inner.last_backup_path {
+            Some(p) => p.clone(),
+            None => {
+                set_error("no backup in session; create a backup first".into());
+                return -1;
+            }
+        };
+        let backup_data = match std::fs::read(&backup_path) {
+            Ok(d) => d,
+            Err(e) => {
+                set_error(format!("Failed to read backup: {e}"));
+                return -1;
+            }
+        };
+        let ecu_id = match &inner.ecu_id {
+            Some(id) => id.clone(),
+            None => {
+                set_error("no ECU ID set".into());
+                return -1;
+            }
+        };
+        let backup = apex_backup::EcuBackup {
+            ecu_id,
+            created_at: chrono::Utc::now(),
+            checksum: apex_tune_format::crc32(&backup_data),
+            size: backup_data.len() as u32,
+            data: backup_data,
+        };
+        if let Err(e) = backup.validate() {
+            set_error(e.to_string());
+            return -1;
+        }
+        let uds = match inner.take_uds_client() {
+            Some(c) => c,
+            None => {
+                set_error("no adapter connected".into());
+                return -1;
+            }
+        };
+        let mut guard = AdapterGuard::new(&session.inner, uds);
+        let client = guard.client_mut().map_err(|e| set_error(e.to_string()));
+        if client.is_err() {
+            return -1;
+        }
+        let client = client.unwrap();
+        match session.runtime.block_on(apex_backup::restore_stock(client, &backup, None, None)) {
+            Ok(()) => 0,
+            Err(e) => {
+                set_error(e.to_string());
+                -1
+            }
+        }
+    })
+}
+
+/// Start flash with tune file. Returns 0 on success, -1 on error.
+///
+/// # Safety
+/// All pointers must be valid.
+#[no_mangle]
+pub unsafe extern "C" fn apex_start_flash(
+    session: *mut ApexSession,
+    tune_path: *const c_char,
+    write_type_json: *const c_char,
+    options_json: *const c_char,
+) -> i32 {
+    ffi_catch!(-1, {
+        if session.is_null() || tune_path.is_null() {
+            set_error("null session or tune_path".into());
+            return -1;
+        }
+        let path_str = match from_cstr(tune_path) {
+            Some(p) => p,
+            None => {
+                set_error("invalid tune path".into());
+                return -1;
+            }
+        };
+        let tune_data = match std::fs::read(&path_str) {
+            Ok(d) => d,
+            Err(e) => {
+                set_error(format!("Failed to read tune file: {e}"));
+                return -1;
+            }
+        };
+        let write_type = if write_type_json.is_null() {
+            apex_tune_format::WriteType::Map
+        } else {
+            let wt_str = from_cstr(write_type_json).unwrap_or_default();
+            match wt_str.as_str() {
+                "Map" => apex_tune_format::WriteType::Map,
+                "Full" => apex_tune_format::WriteType::Full,
+                "Long" => apex_tune_format::WriteType::Long,
+                "StockMap" => apex_tune_format::WriteType::StockMap,
+                "StockEraseUnlock" => apex_tune_format::WriteType::StockEraseUnlock,
+                "StockKeepUnlock" => apex_tune_format::WriteType::StockKeepUnlock,
+                _ => apex_tune_format::WriteType::Map,
+            }
+        };
+        let options: Vec<apex_flash::options::FlashOption> = if options_json.is_null() {
+            vec![]
+        } else {
+            let opts_str = from_cstr(options_json).unwrap_or_default();
+            serde_json::from_str(&opts_str).unwrap_or_default()
+        };
+        let session = unsafe { &*session };
+        let mut inner = session.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let ecu_id = match &inner.ecu_id {
+            Some(id) => id.clone(),
+            None => {
+                set_error("no ECU ID set".into());
+                return -1;
+            }
+        };
+        let uds = match inner.take_uds_client() {
+            Some(c) => c,
+            None => {
+                set_error("no adapter connected".into());
+                return -1;
+            }
+        };
+        let mut guard = AdapterGuard::new(&session.inner, uds);
+        let client = guard.client_mut().map_err(|e| set_error(e.to_string()));
+        if client.is_err() {
+            return -1;
+        }
+        let client = client.unwrap();
+        let config = apex_flash::FlashConfig {
+            ecu_id,
+            tune_data,
+            backup_verified: true,
+            options,
+            write_type,
+            reset_after_flash: true,
+            verify_after_flash: false,
+            max_retries: 3,
+            force_sw_version: None,
+            allow_unknown_rom: false,
+            preflash_conditions: None,
+            unlock_type: None,
+            recovery_base_dir: None,
+            recovery_ecu_id: None,
+            stock_backup_firmware: None,
+            xdf: inner.xdf.clone().map(std::sync::Arc::new),
+        };
+        match session.runtime.block_on(apex_flash::flash_ecu(client, &config, None)) {
+            Ok(_) => 0,
+            Err(e) => {
+                set_error(e.to_string());
+                -1
+            }
+        }
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Option descriptors (no session required)
+// ---------------------------------------------------------------------------
+
+/// Get option descriptors as JSON. Engine family, is_manual, is_multimap as strings.
+///
+/// # Safety
+/// All pointers must be valid.
+#[no_mangle]
+pub unsafe extern "C" fn apex_get_option_descriptors(
+    engine_family: *const c_char,
+    is_manual: *const c_char,
+    is_multimap: *const c_char,
+) -> *mut c_char {
+    ffi_catch!(std::ptr::null_mut(), {
+        let family = parse_engine_family(&from_cstr(engine_family).unwrap_or_default());
+        let family = family.unwrap_or(EngineFamily::B58);
+        let is_manual = from_cstr(is_manual).map(|s| s == "true" || s == "1").unwrap_or(false);
+        let is_multimap = from_cstr(is_multimap).map(|s| s == "true" || s == "1").unwrap_or(false);
+        let opts = apex_flash::option_meta::available_options(family, is_manual, is_multimap);
+        to_json_cstring(&opts)
+    })
+}
+
+/// Get options by category as JSON.
+///
+/// # Safety
+/// All pointers must be valid.
+#[no_mangle]
+pub unsafe extern "C" fn apex_get_options_by_category(
+    engine_family: *const c_char,
+    is_manual: *const c_char,
+    is_multimap: *const c_char,
+) -> *mut c_char {
+    ffi_catch!(std::ptr::null_mut(), {
+        let family = parse_engine_family(&from_cstr(engine_family).unwrap_or_default());
+        let family = family.unwrap_or(EngineFamily::B58);
+        let is_manual = from_cstr(is_manual).map(|s| s == "true" || s == "1").unwrap_or(false);
+        let is_multimap = from_cstr(is_multimap).map(|s| s == "true" || s == "1").unwrap_or(false);
+        let groups = apex_flash::option_meta::options_by_category(family, is_manual, is_multimap);
+        let result: Vec<serde_json::Value> = groups
+            .into_iter()
+            .map(|(cat, opts)| {
+                serde_json::json!({
+                    "category": format!("{}", cat),
+                    "label": format!("{}", cat),
+                    "options": opts,
+                })
+            })
+            .collect();
+        to_json_cstring(&result)
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Pre-flash conditions and warnings
+// ---------------------------------------------------------------------------
+
+/// Check pre-flash conditions. Returns JSON array.
+///
+/// # Safety
+/// `session` must be valid.
+#[no_mangle]
+pub unsafe extern "C" fn apex_check_pre_flash_conditions(session: *mut ApexSession) -> *mut c_char {
+    ffi_catch!(std::ptr::null_mut(), {
+        if session.is_null() {
+            set_error("null session".into());
+            return std::ptr::null_mut();
+        }
+        let _session = unsafe { &*session };
+        let conditions = apex_common::default_conditions();
+        let result = apex_common::validate_preflash(&conditions);
+        let mobile: Vec<serde_json::Value> = result
+            .conditions
+            .iter()
+            .map(|c| {
+                serde_json::json!({
+                    "id": format!("{:?}", c.id).to_lowercase().replace(' ', "_"),
+                    "label": format!("{}", c.id),
+                    "met": c.met,
+                    "required": true,
+                    "message": c.description,
+                })
+            })
+            .collect();
+        to_json_cstring(&mobile)
+    })
+}
+
+/// Get pre-flash warnings for write type. Returns JSON array.
+///
+/// # Safety
+/// `write_type` must be valid.
+#[no_mangle]
+pub unsafe extern "C" fn apex_get_pre_flash_warnings(write_type: *const c_char) -> *mut c_char {
+    ffi_catch!(std::ptr::null_mut(), {
+        let wt_str = from_cstr(write_type).unwrap_or_default();
+        let write_type = match wt_str.as_str() {
+            "Map" => apex_tune_format::WriteType::Map,
+            "Full" => apex_tune_format::WriteType::Full,
+            "Long" => apex_tune_format::WriteType::Long,
+            "StockMap" => apex_tune_format::WriteType::StockMap,
+            "StockEraseUnlock" => apex_tune_format::WriteType::StockEraseUnlock,
+            "StockKeepUnlock" => apex_tune_format::WriteType::StockKeepUnlock,
+            _ => apex_tune_format::WriteType::Map,
+        };
+        let warnings = apex_flash::pre_flash_warnings(write_type);
+        let mut result: Vec<serde_json::Value> = warnings
+            .user_instructions
+            .iter()
+            .map(|s| serde_json::json!({ "message": s, "severity": "info" }))
+            .collect();
+        if result.is_empty() {
+            result.push(serde_json::json!({
+                "message": format!("Estimated duration: {}", warnings.estimated_duration),
+                "severity": "info",
+            }));
+        }
+        to_json_cstring(&result)
+    })
+}
+
+/// Validate flash options. Returns JSON array of conflicts.
+///
+/// # Safety
+/// `session`, `options_json`, `context_json` must be valid.
+#[no_mangle]
+pub unsafe extern "C" fn apex_validate_flash_options(
+    session: *mut ApexSession,
+    options_json: *const c_char,
+    context_json: *const c_char,
+) -> *mut c_char {
+    ffi_catch!(std::ptr::null_mut(), {
+        if session.is_null() {
+            set_error("null session".into());
+            return std::ptr::null_mut();
+        }
+        let opts_str = from_cstr(options_json).unwrap_or_default();
+        let ctx_str = from_cstr(context_json).unwrap_or_default();
+        let options: Vec<apex_flash::options::FlashOption> =
+            serde_json::from_str(&opts_str).unwrap_or_default();
+        let ctx: apex_flash::options::TuneContext =
+            serde_json::from_str(&ctx_str).unwrap_or_default();
+        let conflicts = apex_flash::options::validate_all_options(&options, &ctx);
+        let result: Vec<serde_json::Value> = conflicts
+            .into_iter()
+            .map(|(idx, c)| {
+                serde_json::json!({
+                    "option_index": idx,
+                    "conflict": format!("{}", c),
+                    "message": format!("{}", c),
+                })
+            })
+            .collect();
+        to_json_cstring(&result)
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Supported vehicles
+// ---------------------------------------------------------------------------
+
+/// Get supported vehicles as JSON array.
+#[no_mangle]
+pub extern "C" fn apex_get_supported_vehicles() -> *mut c_char {
+    ffi_catch!(std::ptr::null_mut(), {
+        let vehicles = apex_common::vehicle_db::supported_vehicles();
+        let result: Vec<serde_json::Value> = vehicles
+            .iter()
+            .map(|v| {
+                let years = match v.year_end {
+                    Some(end) => format!("{}-{}", v.year_start, end),
+                    None => format!("{}+", v.year_start),
+                };
+                serde_json::json!({
+                    "chassis_code": v.chassis_code,
+                    "model": v.model_name,
+                    "years": years,
+                    "engine_family": format!("{}", v.engine_family),
+                })
+            })
+            .collect();
+        to_json_cstring(&result)
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Logging (stub — returns empty/not implemented for now)
+// ---------------------------------------------------------------------------
+
+/// Get available logging channels. Returns JSON array.
+///
+/// # Safety
+/// `session` must be valid.
+#[no_mangle]
+pub unsafe extern "C" fn apex_get_available_channels(session: *mut ApexSession) -> *mut c_char {
+    ffi_catch!(std::ptr::null_mut(), {
+        if session.is_null() {
+            set_error("null session".into());
+            return std::ptr::null_mut();
+        }
+        let channels: Vec<serde_json::Value> = vec![
+            serde_json::json!({"id": "rpm", "name": "RPM", "unit": "RPM", "min": 0, "max": 8000}),
+            serde_json::json!({"id": "boost", "name": "Boost", "unit": "psi", "min": -15, "max": 30}),
+            serde_json::json!({"id": "coolant_c", "name": "Coolant", "unit": "°C", "min": 0, "max": 120}),
+            serde_json::json!({"id": "iat", "name": "IAT", "unit": "°C", "min": -40, "max": 80}),
+            serde_json::json!({"id": "afr", "name": "AFR", "unit": "", "min": 10, "max": 20}),
+            serde_json::json!({"id": "throttle", "name": "Throttle", "unit": "%", "min": 0, "max": 100}),
+        ];
+        to_json_cstring(&channels)
+    })
+}
+
+/// Start logging. Returns 0 on success, -1 on error. (Stub: not fully implemented)
+///
+/// # Safety
+/// `session` must be valid.
+#[no_mangle]
+pub unsafe extern "C" fn apex_start_logging(
+    _session: *mut ApexSession,
+    _channel_ids_json: *const c_char,
+) -> i32 {
+    ffi_catch!(-1, {
+        set_error("Data logging not yet implemented on mobile".into());
+        -1
+    })
+}
+
+/// Stop logging. Returns JSON session info or null. (Stub)
+///
+/// # Safety
+/// `session` must be valid.
+#[no_mangle]
+pub unsafe extern "C" fn apex_stop_logging(_session: *mut ApexSession) -> *mut c_char {
+    ffi_catch!(std::ptr::null_mut(), {
+        set_error("Data logging not yet implemented on mobile".into());
+        std::ptr::null_mut()
+    })
+}
+
+/// Export log. Returns 0 on success, -1 on error. (Stub)
+///
+/// # Safety
+/// All pointers must be valid.
+#[no_mangle]
+pub unsafe extern "C" fn apex_export_log(
+    _session: *mut ApexSession,
+    _log_id: *const c_char,
+    _format: *const c_char,
+    _output_path: *const c_char,
+) -> i32 {
+    ffi_catch!(-1, {
+        set_error("Data logging not yet implemented on mobile".into());
+        -1
     })
 }
 

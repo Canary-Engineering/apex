@@ -396,7 +396,10 @@ impl EcuMemoryMap {
             if sector.name == "Calibration" {
                 continue;
             }
-            let sector_end = sector.start.checked_add(sector.size).unwrap_or(u32::MAX);
+            let sector_end = match sector.start.checked_add(sector.size) {
+                Some(end) => end,
+                None => return None, // overflow = invalid sector, reject
+            };
             // Reject if cal_start falls inside this sector
             if cal_start_offset >= sector.start && cal_start_offset < sector_end {
                 return None;

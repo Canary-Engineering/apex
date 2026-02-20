@@ -7,6 +7,35 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [0.9.4] - 2026-02-20
 
+### Mobile FFI Integration — Full apex-mobile support
+
+Added 20+ FFI exports and JNI bindings to complete the apex-mobile integration.
+Previously, many operations (DTC, backup, flash, options, adaptations) were
+exposed in the TypeScript API but had no native implementation.
+
+#### New FFI exports (`apex-ffi`)
+
+- **DME / DTC**: `apex_read_dme_info`, `apex_read_dtcs`, `apex_clear_dtcs`
+- **Adaptations**: `apex_reset_adaptation`, `apex_reset_all_adaptations`
+- **Backup / Flash**: `apex_create_backup`, `apex_flash_to_stock`, `apex_start_flash`
+- **Option descriptors**: `apex_get_option_descriptors`, `apex_get_options_by_category`
+- **Validation**: `apex_validate_flash_options`, `apex_check_pre_flash_conditions`, `apex_get_pre_flash_warnings`
+- **Vehicles**: `apex_get_supported_vehicles`
+- **Logging** (stub): `apex_get_available_channels`, `apex_start_logging`, `apex_stop_logging`, `apex_export_log`
+- **Write type**: `apex_detect_write_type_by_size` — tune-size-only variant for mobile
+
+#### Session state
+
+- `SessionInner` now stores `last_backup_path` for `flash_to_stock` (restore uses last backup from session).
+
+#### ROM lookup
+
+- `apex_lookup_rom` JSON response now includes `cal_start` from the memory map.
+
+#### JNI
+
+- All new functions have matching `Java_expo_modules_apexcore_ApexCoreBridge_native*` bindings.
+
 ### Security Audit — 5-round comprehensive hardening (~85 fixes)
 
 A systematic multi-round security and correctness audit identified and resolved

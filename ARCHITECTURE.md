@@ -231,7 +231,15 @@ The **apex-ffi** crate provides `extern "C"` functions for cross-language consum
 - **Session lifecycle**: `apex_create_session` / `apex_free_session` — manages a tokio runtime + session state.
 - **Adapter connection**: `apex_connect_adapter(addr, port)` / `apex_disconnect_adapter` / `apex_is_connected`.
 - **ECU operations**: `apex_load_xdf`, `apex_set_engine_family`, `apex_get_ecu_info`, `apex_get_flash_options`, `apex_apply_flash_options`.
-- **ROM database**: `apex_lookup_rom(family, sw_version)` returns JSON with ECU type and memory map; `apex_rom_count()` for total entries.
+- **ROM database**: `apex_lookup_rom(family, sw_version)` returns JSON with ECU type, memory map, and `cal_start`; `apex_rom_count()` for total entries.
+- **DME / DTC**: `apex_read_dme_info`, `apex_read_dtcs`, `apex_clear_dtcs`.
+- **Adaptations**: `apex_reset_adaptation`, `apex_reset_all_adaptations`.
+- **Backup / Flash**: `apex_create_backup(output_path)`, `apex_flash_to_stock`, `apex_start_flash(tune_path, write_type, options_json)`. Session stores `last_backup_path` for restore.
+- **Option descriptors**: `apex_get_option_descriptors`, `apex_get_options_by_category` (engine family, is_manual, is_multimap).
+- **Validation**: `apex_validate_flash_options`, `apex_check_pre_flash_conditions`, `apex_get_pre_flash_warnings`.
+- **Vehicles**: `apex_get_supported_vehicles` — static vehicle database.
+- **Write type**: `apex_detect_write_type(session, tune_data, len)` and `apex_detect_write_type_by_size(session, tune_len)` for mobile.
+- **Logging** (stub): `apex_get_available_channels`, `apex_start_logging`, `apex_stop_logging`, `apex_export_log` — return "not yet implemented".
 - **Compression**: `apex_compress_nrv2b` / `apex_free_compressed`.
 - **Error handling**: Thread-local `LAST_ERROR` with `apex_get_last_error()`.
 
@@ -310,7 +318,7 @@ Key safety principles enforced:
 
 ### FFI safety
 
-- All 30 JNI functions wrapped in `jni_catch!` with correct return
+- All 50+ JNI functions wrapped in `jni_catch!` with correct return
   defaults (−1 for error-convention functions, 0/null for handle/pointer).
 - `AdapterGuard` RAII struct ensures the UDS adapter is restored to the
   session on all exit paths (normal, early return, panic).

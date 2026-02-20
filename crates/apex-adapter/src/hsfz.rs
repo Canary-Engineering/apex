@@ -297,6 +297,8 @@ pub(crate) async fn hsfz_connect(
     .map_err(|e| CanaryError::ConnectionLost {
         reason: format!("connect {addr:?}: {e}"),
     })?;
-    let _ = stream.set_nodelay(true);
+    if let Err(e) = stream.set_nodelay(true) {
+        tracing::warn!("TCP_NODELAY set failed: {e}");
+    }
     Ok(stream)
 }

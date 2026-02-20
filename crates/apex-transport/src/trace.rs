@@ -158,7 +158,9 @@ impl<T: Transport> Transport for TracedTransport<T> {
         // Flush/close the log file on disconnect.
         let mut guard = self.file.lock().await;
         if let Some(mut f) = guard.take() {
-            let _ = f.flush().await;
+            if let Err(e) = f.flush().await {
+                tracing::warn!("trace log flush failed on disconnect: {e}");
+            }
         }
 
         res
@@ -304,6 +306,8 @@ mod tests {
         assert!(log.contains(" rx "), "log missing rx line: {log}");
 
         // Best-effort cleanup.
-        let _ = tokio::fs::remove_file(&path).await;
+        if let Err(e) = tokio::fs::remove_file(&path).await {
+            tracing::warn!("trace test temp file cleanup failed: {e}");
+        }
     }
 }
