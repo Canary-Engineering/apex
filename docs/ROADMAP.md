@@ -11,9 +11,9 @@ production-ready MHD Flasher clone.
 
 | Metric | Value |
 |--------|-------|
-| Rust source lines (apex core) | ~24,300 |
+| Rust source lines (apex core) | ~25,700 |
 | Crates | 12 |
-| Tests passing | 481 |
+| Tests passing | 489 |
 | RE findings verified | 12 major items |
 | Firmware ROMs analyzed | 124 |
 | XDF files validated | 102 |
@@ -65,7 +65,7 @@ commercial tool behavior:
 | Memory services | **Done** | ReadMemoryByAddress (0x23), WriteMemoryByAddress (0x3D) |
 | IO Control | **Done** | InputOutputControlByIdentifier (0x2F) |
 | MapSwitchBase | **Done** | Template loading for MHD+ calibration extension |
-| FFI/mobile bridge | **Done** | 20+ extern "C" functions, JNI bridge for Android |
+| FFI/mobile bridge | **Done** | 30+ extern "C" functions, full JNI + Kotlin bridge for Android |
 
 ---
 
@@ -87,7 +87,7 @@ These are features MHD has that apex has zero code for:
 |---------|-----------|--------|--------|
 | **Bootloader patching** | Yes, for OBD unlock | Needed for first-time unlock of MG1/MD1 ECUs. Types and read/validate exist; patch logic is missing. | **40-60 hrs** |
 | **Licensing/entitlement** | Yes, SKU-based | Purchase flow, feature gating, activation | **60-80 hrs** (app layer) |
-| **Mobile app UI** | Yes, full Android/iOS | UI is ~95% built in apex-mobile (Expo/RN). Needs backend bridge only. | **40-80 hrs** (bridge layer) |
+| **Mobile app UI** | Yes, full Android/iOS | UI is ~95% built in apex-mobile (Expo/RN). Bridge layer largely wired (35+ TS API functions, Kotlin bridge, context ops). Remaining: real data streaming, flash progress callbacks. | **10-20 hrs** (remaining bridge) |
 | **Backend API** | Yes, JWT auth, secure storage | Server for maps, licenses, telemetry | **80-120 hrs** (app layer) |
 | **Advanced monitoring** | Yes, OxyPlot gauges | Real-time graphing, log management | **40-60 hrs** (app layer) |
 | **JB4 integration** | Yes, MAP 0 check, BEF maps | Third-party hardware support | **20-30 hrs** |
@@ -103,7 +103,7 @@ implemented, ROM database has 96 real entries, and all 46+ flash options
 have XDF-backed resolvers. One blocker remains:
 
 1. **No hardware testing** -- Zero bytes have been sent to a real ECU.
-   The protocol stack is tested against mocks only (481 tests passing).
+   The protocol stack is tested against mocks only (489 tests passing).
    We need to connect to a real B58 ECU and validate: session entry,
    DID reads, security access, and a non-destructive RequestUpload
    before attempting any write.
@@ -127,10 +127,10 @@ have XDF-backed resolvers. One blocker remains:
 | Bootloader patching | 40-60 | Unlock detection, patch application |
 | MultiMap RAM addresses | 20-30 | Requires RE of DME-side code |
 | Hardware validation | 20-40 | Real ECU testing, edge case discovery |
-| Mobile app bridge layer | 40-80 | UI is 95% done; need API service, real data |
+| Mobile app bridge layer | 10-20 | Bridge largely wired; remaining: real data streaming, flash callbacks |
 | Backend/licensing | 80-120 | Server, auth, map distribution |
 | Polish, testing, QA | 60-80 | Production hardening |
-| **Total to full clone** | **~320-490 hrs** | |
+| **Total to full clone** | **~270-430 hrs** | |
 
 That's roughly **2-3 months of full-time solo development** or
 **4-6 weeks with a small team (2-3 devs)**.
@@ -165,8 +165,9 @@ Now the only unknowns are things that **require a car** to test.
    addresses for the live adjustment system. Requires bench RE with
    IDA/Ghidra on a DME firmware binary.
 
-4. **Mobile app bridge** -- apex-mobile UI is 95% done. Build the
-   API service layer to replace MockDataContext with real ECU comms.
+4. **Mobile app bridge** -- apex-mobile bridge layer is largely wired
+   (35+ TS API functions, JNI/Kotlin bridge, all screens connected to
+   context). Remaining: real-time data streaming and flash progress callbacks.
 
 ---
 
@@ -192,7 +193,7 @@ Now the only unknowns are things that **require a car** to test.
 | DTC management | Yes | **Done** (read/clear + code history) | -- |
 | Diagnostics (DmeInfo) | Yes | **Done** (battery, flash counter, OBD readiness) | -- |
 | Vehicle database | Yes | **Done** (14+ vehicles) | -- |
-| Mobile app | Yes | UI 95% done. Needs bridge. | 40-80 hrs |
+| Mobile app | Yes | UI 95% done. Bridge 80% wired. | 10-20 hrs |
 | Licensing | Yes | **Not in scope** (closed layer) | 60-80 hrs |
 | Backend API | Yes | **Not in scope** (closed layer) | 80-120 hrs |
 
@@ -205,14 +206,15 @@ behavior. The remaining 5% is hardware validation and bootloader patch
 logic.
 
 The **user-facing product** (full MHD clone with app, maps, licensing)
-is ~50-55% done. The mobile app UI is 95% complete (apex-mobile, Expo/RN,
-~4,100 lines across 8 screens and 20+ components). The core library
-now covers diagnostics (DmeInfo), live adjustments, channel alerts,
-unit conversions, vehicle database, and code history. What's left is
-the bridge layer connecting the app to the Rust core, KWP2000 for N54,
-and backend/licensing.
+is ~60-65% done. The mobile app UI is 95% complete (apex-mobile, Expo/RN,
+~5,400 lines across 8 screens and 20+ components) and the FFI bridge
+layer is ~80% wired (35+ TypeScript API functions, full JNI/Kotlin bridge,
+all screens connected to real context operations with mock fallback).
+What's left is real-time data streaming, flash progress callbacks,
+KWP2000 for N54, and backend/licensing.
 
 The highest-risk remaining unknown is **whether the ECU accepts our
 protocol implementation at all**. Everything is based on RE and mocks.
 The first real ECU connection will either validate months of work or
 reveal fundamental issues. That test should happen as soon as possible.
+possible.
