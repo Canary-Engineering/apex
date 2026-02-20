@@ -16,18 +16,25 @@ This document describes how the crates fit together and how data flows for flash
                     │   - bootloader        │
                     │   - recovery          │
                     │   - stock             │
+                    │   - post_flash        │
+                    │   - multimap_compose  │
                     │  apex-backup          │
                     │  apex-metrics         │
                     │   - logging           │
                     │   - channel_import    │
                     │   - dtc_service       │
+                    │   - code_history      │
+                    │   - units             │
                     └──────────┬───────────┘
                                │
                     ┌──────────▼───────────┐
                     │     apex-uds          │
                     │  session, security,   │
                     │  transfer, data, dtc, │
-                    │  coding, routines     │
+                    │  coding, routines,    │
+                    │  identify, memory,    │
+                    │  io_control,          │
+                    │  live_adjust, kwp2000 │
                     └──────────┬───────────┘
                                │
                     ┌──────────▼───────────┐
@@ -44,7 +51,8 @@ This document describes how the crates fit together and how data flows for flash
     apex-ffi provides C ABI / JNI exports for mobile and external consumers.
 
     All crates depend on apex-common (types, errors, progress,
-    ecu_status, unlock, preflash, adaptation, sgbm, rom_db).
+    ecu_status, unlock, preflash, adaptation, sgbm, rom_db,
+    menu, multimap, vehicle_db, antilag).
 
     apex-test-utils provides MockTransport and fixtures for testing.
 ```
@@ -103,6 +111,96 @@ If `FlashConfig::stock_backup_firmware` is provided, the flash pipeline parses B
 
 - `UdsClient::switch_active_map(slot)` sends a RoutineControl (0x31) with the target map index.
 - `MultiMapCapability` (from `apex_common::multimap`) describes per-family slot counts and whether steering wheel control is supported.
+
+### MHD+ menu system
+
+The MHD+ steering wheel menu system provides a 3-page interface for runtime ECU configuration:
+
+- **Menu state machine:** The menu FSM lives in `apex-common::menu` as a pure state machine. It defines `MenuPage`, `MenuState`, `MenuEvent`, `CelBlinkPattern`, and `ExhaustFlapMode` types for modeling the menu navigation and selection flow.
+- **UDS memory services:** `apex-uds` now supports ReadMemoryByAddress (0x23), WriteMemoryByAddress (0x3D), and InputOutputControlByIdentifier (0x2F) for runtime ECU RAM access and actuator overrides. These services are exposed via the `apex-uds::memory` and `apex-uds::io_control` modules.
+- **MapSwitchBase template:** `apex-flash::mapswitch_base` handles loading the MapSwitchBase template for the MHD+ calibration extension region. This template provides the overlay structure needed for menu-driven map switching.
+- **FFI orchestration:** The closed app orchestrates the menu via `apex-ffi` menu exports (`apex_menu_enter`, `apex_menu_next_page`, `apex_menu_select_up`, `apex_menu_select_down`, `apex_menu_confirm`, `apex_menu_cel_pattern`, `apex_menu_rpm_for_selection`).
+- **Map slot counts:** `MultiMapCapability` from `apex-common::multimap` still provides map slot counts per ECU family, which the menu system uses to validate map selection ranges.
+
+### Post-flash sequence
+
+`flash_ecu` now saves ECU coding data before entering the programming session and, after a successful transfer, runs `post_flash::post_flash_sequence`:
+
+1. Switch ECU back to default diagnostic session.
+2. Clear all DTCs (group 0xFFFFFF).
+3. Restore the previously saved ECU coding data.
+
+`post_flash::verify_connection()` reads DID 0xF186 as a quick liveness check before starting a flash.
+
+---
+
+## Diagnostics
+
+`apex-metrics::dtc_service::read_dme_info()` returns a [`DmeInfo`](crates/apex-metrics/src/dtc_service.rs) aggregate containing:
+
+- VIN, SW version, factory SW version, HW part number (from `apex-uds::identify`)
+- Battery voltage (DID 0xDD5C, 2-byte BE, ×0.1 V)
+- Flash counter (DID 0x2504, 2-byte BE reprogramming count)
+- OBD-II readiness monitor status (DID 0xF40B)
+- Stored DTCs with status bytes
+
+---
+
+## Live adjustments executor
+
+`apex-uds::live_adjust` bridges the MHD+ menu FSM (from `apex-common::menu`) to real UDS commands:
+
+- **`LiveAdjustAddressMap`** — configurable per-ROM addresses for active map slot, exhaust flap override, ethanol content, CEL/MIL IO control, and tach needle IO control.
+- **`execute_menu_transition()`** — compares old/new `MenuState` and sends UDS writes for map switching, exhaust flap, and CEL/tach needle overrides.
+- **`app_switch_map()`** — phone-triggered map switch (no steering wheel menu involved); exposed via FFI as `apex_switch_map`.
+- **`read_live_state()`** — reads current map slot, exhaust flap mode, and ethanol content from ECU RAM.
+
+---
+
+## Channel enhancements
+
+- **`ChannelReadMethod`** — each channel can be read via standard UDS DID (0x22) or via `ReadMemoryByAddress` (0x23) for MHD+ runtime RAM values.
+- **`AlertThresholds`** — per-channel min/max values; the app fires a gauge alert when exceeded.
+- **Unit conversion system** — `apex-metrics::units` provides conversions for pressure (PSI/BAR/kPa), temperature (°C/°F), and speed (km/h/mph).
+- **Peak hold tracking** — `MonitorConfig::peak_hold_ms` controls how long the peak indicator stays on-screen.
+- **Auto-logging trigger** — `MonitorConfig::auto_start_pedal_threshold` + `auto_start_channel_id` start logging when accelerator pedal exceeds a threshold.
+
+---
+
+## MultiMap composition
+
+- `apex-flash::multimap_compose`: `compose_multimap()` overlays per-slot calibration data onto a base calibration binary. Validates slot size consistency and calibration sector bounds.
+- OTS (off-the-shelf) maps are standard `.bin` calibration files with no special format — they flash identically to custom tunes. Catalog/selection logic belongs in the app layer, not this core library.
+
+---
+
+## Vehicle database
+
+`apex-common::vehicle_db` provides a static list of 14+ supported BMW vehicles mapping chassis code, model name, production years, and engine family. Helpers: `supported_vehicles()`, `vehicles_for_engine()`, `is_chassis_supported()`.
+
+---
+
+## Code history
+
+`apex-metrics::code_history` provides persistent DTC storage across sessions. `CodeHistory::record_dtcs()` upserts entries by DTC code, tracking first-seen, last-seen, occurrence count, and status. JSON serialization for storage.
+
+---
+
+## Write type detection
+
+`apex-flash::detect_write_type()` determines the appropriate `WriteType` (Map, Long, Full) by comparing tune data length against the ECU memory map sector sizes. `pre_flash_warnings()` returns estimated duration, user instructions, and whether a battery charger is recommended based on write type.
+
+---
+
+## KWP2000
+
+`apex-uds::kwp2000` provides a stub module for N54 (MSD80/MSD81) support:
+
+- **Protocol constants** — all KWP2000 service IDs (0x10, 0x27, 0x34, 0x36, 0x37, etc.).
+- **Session types** — `Kwp2000Session` with Standard (0x81), Programming (0x85), Extended (0x89), Development (0x86).
+- **NRC codes** — KWP2000-specific negative response codes.
+- **MSD80 constants** — flash base address, cal start, cal size, security level.
+- **`Kwp2000Client<T>`** — placeholder client struct; protocol implementation is pending.
 
 ---
 

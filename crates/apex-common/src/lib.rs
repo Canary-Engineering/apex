@@ -21,17 +21,20 @@
 //! any damage to vehicles, ECUs, or other property. Use at your own risk.
 
 pub mod adaptation;
+pub mod antilag;
 pub mod checksum;
 pub mod ecu;
 pub mod ecu_status;
 pub mod ecu_type;
 pub mod error;
+pub mod menu;
 pub mod multimap;
 pub mod preflash;
 pub mod progress;
 pub mod rom_db;
 pub mod sgbm;
 pub mod unlock;
+pub mod vehicle_db;
 
 pub use adaptation::{AdaptationResetConfig, AdaptationResetResult, AdaptationType};
 pub use ecu::{EcuId, EngineFamily, Platform, RomInfo};
@@ -45,17 +48,25 @@ pub use sgbm::{
     detect_ecu_subvariant, parse_sgbm_headers, FirmwareFormat, SgbmAnalysis, SgbmBlock,
     SgbmBlockType,
 };
+pub use menu::{
+    cel_pattern_for_page, exhaust_flap_to_selection, menu_transition, rpm_for_selection,
+    selection_to_exhaust_flap, CelBlinkPattern, ExhaustFlapMode, MenuEvent, MenuPage, MenuState,
+};
 pub use multimap::{
     multimap_capability, MapSlot, MapSwitchMethod, MapSwitchRequest, MultiMapCapability,
     MAX_MAP_SLOTS,
 };
 pub use preflash::{
     default_conditions, validate_preflash, PreFlashCheckResult, PreFlashCondition,
-    PreFlashConditionId, MIN_BATTERY_VOLTAGE, RECOMMENDED_BATTERY_VOLTAGE,
+    PreFlashConditionId, PreFlashWarnings, MIN_BATTERY_VOLTAGE, RECOMMENDED_BATTERY_VOLTAGE,
 };
 pub use progress::{ProgressCallback, ProgressEvent, ProgressPhase};
 pub use rom_db::{lookup as rom_lookup, RomDefinition, RomKey};
 pub use unlock::{unlock_requirement, UnlockMethod, UnlockRequirement, UnlockType};
+pub use antilag::{antilag_activation, AntilagActivation};
+pub use vehicle_db::{
+    is_chassis_supported, supported_vehicles, vehicles_for_engine, ChassisGeneration, VehicleEntry,
+};
 pub use checksum::{
     crc32_ieee, extract_cal_start_from_deadbeef, fix_bosch10_be, fix_bosch10_le,
     fix_offset_for_external_flash, parse_ercosek, parse_tc298_checksums, pflash_to_offset,

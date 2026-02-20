@@ -10,7 +10,12 @@ use serde::{Deserialize, Serialize};
 
 use crate::EngineFamily;
 
-/// Zero-based index of a map slot (0 = first map, 1 = second, etc.).
+/// One-based map slot index (1 = Map 1, 2 = Map 2, etc.).
+///
+/// User-facing code, flash options, and the menu system all use 1-based
+/// slot numbering. The conversion to 0-based ECU representation (where
+/// needed) happens at the write boundary in `resolve_map_slot()` and
+/// `write_active_map_slot()`.
 pub type MapSlot = u8;
 
 /// Maximum number of map slots supported by any ECU in this codebase.

@@ -271,6 +271,8 @@ pub fn script_successful_flash_for_write(
     };
     let total_blocks = actual_transfer_size.div_ceil(transfer_size);
 
+    // Pre-flash coding read (NRC 0x31 = request out of range, no coding data)
+    mock.push_nrc(0x22, 0x31);
     // DiagnosticSessionControl positive response (0x50 + sub)
     mock.push_ok(&[0x50, 0x02]);
     // SecurityAccess RequestSeed positive response (0x67 + sub + seed)
@@ -288,6 +290,10 @@ pub fn script_successful_flash_for_write(
     }
     // RequestTransferExit
     mock.push_ok(&[0x77]);
+    // Post-flash: enter default session
+    mock.push_ok(&[0x50, 0x01]);
+    // Post-flash: clear DTCs
+    mock.push_ok(&[0x54]);
 }
 
 /// Script the mock transport for a successful **resumed** flash (erase skipped).
@@ -320,6 +326,8 @@ pub fn script_successful_flash_resume_for_write(
     };
     let total_blocks = actual_transfer_size.div_ceil(transfer_size);
 
+    // Pre-flash coding read (NRC 0x31 = request out of range, no coding data)
+    mock.push_nrc(0x22, 0x31);
     // DiagnosticSessionControl positive response
     mock.push_ok(&[0x50, 0x02]);
     // SecurityAccess RequestSeed positive response
@@ -336,6 +344,10 @@ pub fn script_successful_flash_resume_for_write(
     }
     // RequestTransferExit
     mock.push_ok(&[0x77]);
+    // Post-flash: enter default session
+    mock.push_ok(&[0x50, 0x01]);
+    // Post-flash: clear DTCs
+    mock.push_ok(&[0x54]);
 }
 
 /// Convert recorded UDS requests into normalized step strings.
@@ -403,6 +415,7 @@ pub fn expected_flash_trace(
     let total_blocks = (download_size as usize).div_ceil(map.transfer_size as usize);
 
     let mut steps = vec![
+        "22".to_string(), // pre-flash coding read
         "10:02".to_string(),
         "27:01".to_string(),
         "27:02".to_string(),
@@ -417,6 +430,9 @@ pub fn expected_flash_trace(
         steps.push("36".to_string());
     }
     steps.push("37".to_string());
+    // Post-flash sequence
+    steps.push("10:01".to_string()); // enter default session
+    steps.push("14".to_string()); // clear DTCs
     if reset_after_flash {
         steps.push("11:01".to_string());
     }

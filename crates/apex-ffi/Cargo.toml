@@ -21,6 +21,7 @@ apex-adapter.workspace = true
 apex-xdf.workspace = true
 apex-compress.workspace = true
 apex-tune-format.workspace = true
+bytes.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread"] }
 serde.workspace = true
 serde_json.workspace = true

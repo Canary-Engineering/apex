@@ -8,17 +8,20 @@
 //! The logging session:
 //! 1. Validates requested channels are available on the connected ECU/ROM.
 //! 2. Starts a polling loop at the configured interval.
-//! 3. Reads each channel via UDS ReadDataByIdentifier.
+//! 3. Reads each channel via UDS ReadDataByIdentifier or ReadMemoryByAddress.
 //! 4. Decodes raw values using the channel's scale/offset formula.
 //! 5. Writes decoded samples to CSV and/or legacy log format.
 //! 6. Exposes a stream of live samples for the app's gauge UI.
+//! 7. Tracks peak (min/max) values and checks alert thresholds.
+
+use std::collections::HashMap;
+use std::time::Instant;
 
 use apex_common::CanaryError;
 use apex_transport::Transport;
 use serde::{Deserialize, Serialize};
-use std::time::Instant;
 
-use crate::channel::ChannelDefinition;
+use crate::channel::{ChannelDefinition, ChannelReadMethod};
 use crate::{DataSample, MonitorConfig};
 
 /// State of a logging session.
@@ -48,6 +51,19 @@ impl std::fmt::Display for LoggingState {
     }
 }
 
+/// An alert triggered when a channel value exceeds its configured thresholds.
+#[derive(Debug, Clone)]
+pub struct GaugeAlert {
+    /// Channel that triggered the alert.
+    pub channel_id: String,
+    /// Decoded value that triggered the alert.
+    pub value: f64,
+    /// The threshold that was exceeded.
+    pub threshold: f64,
+    /// `true` = value exceeded max, `false` = value dropped below min.
+    pub is_over_max: bool,
+}
+
 /// A data logging session that polls ECU channels at a configured interval.
 pub struct LoggingSession<T: Transport> {
     /// UDS client for ECU communication.
@@ -62,6 +78,8 @@ pub struct LoggingSession<T: Transport> {
     samples: Vec<DataSample>,
     /// Session start time.
     started_at: Option<Instant>,
+    /// Per-channel peak values: `(min, max)` since session start.
+    peak_values: HashMap<String, (f64, f64)>,
 }
 
 impl<T: Transport> LoggingSession<T> {
@@ -78,6 +96,7 @@ impl<T: Transport> LoggingSession<T> {
             state: LoggingState::Ready,
             samples: Vec::new(),
             started_at: None,
+            peak_values: HashMap::new(),
         }
     }
 
@@ -98,7 +117,7 @@ impl<T: Transport> LoggingSession<T> {
 
     /// Start the logging session.
     ///
-    /// Begins polling channels at the configured interval.
+    /// Begins polling channels at the configured interval. Resets peak values.
     pub fn start(&mut self) -> Result<(), CanaryError> {
         if self.state != LoggingState::Ready && self.state != LoggingState::Stopped {
             return Err(CanaryError::Internal(format!(
@@ -109,6 +128,7 @@ impl<T: Transport> LoggingSession<T> {
         self.state = LoggingState::Recording;
         self.started_at = Some(Instant::now());
         self.samples.clear();
+        self.peak_values.clear();
         Ok(())
     }
 
@@ -141,10 +161,16 @@ impl<T: Transport> LoggingSession<T> {
         self.state = LoggingState::Stopped;
     }
 
+    /// Per-channel peak (min, max) values since session start.
+    pub fn peak_values(&self) -> &HashMap<String, (f64, f64)> {
+        &self.peak_values
+    }
+
     /// Poll all configured channels once and return the samples.
     ///
-    /// This is the core polling function called on each interval tick.
-    /// It reads each channel's DID, decodes the value, and stores the sample.
+    /// Reads each channel via DID or RAM address depending on its
+    /// `read_method`, decodes the value, updates peak tracking, and
+    /// stores the sample.
     pub async fn poll_once(&mut self) -> Result<Vec<DataSample>, CanaryError> {
         if self.state != LoggingState::Recording {
             return Err(CanaryError::Internal(format!(
@@ -165,7 +191,14 @@ impl<T: Transport> LoggingSession<T> {
                 continue;
             }
 
-            match self.uds.read_data_by_identifier(ch.did).await {
+            let read_result = match ch.read_method {
+                ChannelReadMethod::Did => self.uds.read_data_by_identifier(ch.did).await,
+                ChannelReadMethod::RamAddress { address } => {
+                    self.uds.read_memory(address, ch.length).await
+                }
+            };
+
+            match read_result {
                 Ok(raw_response) => {
                     let raw_bytes = if raw_response.len() > ch.offset as usize {
                         let start = ch.offset as usize;
@@ -178,6 +211,17 @@ impl<T: Transport> LoggingSession<T> {
                     let raw_value = decode_raw_integer(&raw_bytes);
                     let decoded = raw_value as f64 * ch.scale + ch.offset_value;
 
+                    let peak = self
+                        .peak_values
+                        .entry(ch.id.clone())
+                        .or_insert((decoded, decoded));
+                    if decoded < peak.0 {
+                        peak.0 = decoded;
+                    }
+                    if decoded > peak.1 {
+                        peak.1 = decoded;
+                    }
+
                     let sample = DataSample {
                         channel_id: ch.id.clone(),
                         raw_value: raw_bytes,
@@ -189,7 +233,6 @@ impl<T: Transport> LoggingSession<T> {
                     batch.push(sample);
                 }
                 Err(e) => {
-                    // Channel read failed — skip this channel for this poll tick.
                     tracing::debug!(channel = %ch.id, error = %e, "channel read failed, skipping");
                     continue;
                 }
@@ -198,6 +241,39 @@ impl<T: Transport> LoggingSession<T> {
 
         self.samples.extend(batch.clone());
         Ok(batch)
+    }
+
+    /// Check alert thresholds against a batch of samples.
+    ///
+    /// Returns a list of alerts for any channel whose decoded value exceeds
+    /// its configured min/max thresholds.
+    pub fn check_alerts(&self, samples: &[DataSample]) -> Vec<GaugeAlert> {
+        let channel_map: HashMap<&str, &ChannelDefinition> =
+            self.channels.iter().map(|ch| (ch.id.as_str(), ch)).collect();
+
+        let mut alerts = Vec::new();
+        for sample in samples {
+            if let Some(ch) = channel_map.get(sample.channel_id.as_str()) {
+                if let Some(ref alert) = ch.alert {
+                    if sample.decoded_value > alert.max {
+                        alerts.push(GaugeAlert {
+                            channel_id: sample.channel_id.clone(),
+                            value: sample.decoded_value,
+                            threshold: alert.max,
+                            is_over_max: true,
+                        });
+                    } else if sample.decoded_value < alert.min {
+                        alerts.push(GaugeAlert {
+                            channel_id: sample.channel_id.clone(),
+                            value: sample.decoded_value,
+                            threshold: alert.min,
+                            is_over_max: false,
+                        });
+                    }
+                }
+            }
+        }
+        alerts
     }
 
     /// Export all collected samples to CSV format.

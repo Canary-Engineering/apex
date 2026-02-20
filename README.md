@@ -35,6 +35,9 @@
 | **apex-metrics** | Live monitoring (DIDs), data logging sessions, channel/preset import, DTC read/clear, adaptation reset, CSV and `.canarylog` export |
 | **apex-tune-format** | Tune/map binary parsing and validation; raw BIN and APEX container formats; CRC-32, VIN extraction, RSA signature stubs |
 | **apex-test-utils** | Shared testing utilities: `MockTransport`, test fixtures, progress helpers |
+| **apex-xdf** | TunerPro XDF parser: extracts calibration table addresses, sizes, and metadata from XDF ROM definitions |
+| **apex-compress** | NRV2B (UCL) compression for MG1/MD1 OBD flash transfers; matches `libNRVcomp.so` from MHD |
+| **apex-ffi** | C ABI / JNI exports for mobile and external consumers; JSON-over-FFI for complex types |
 
 All crates depend on **apex-common**. See [ARCHITECTURE.md](ARCHITECTURE.md) for the dependency graph and data flow.
 

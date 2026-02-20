@@ -19,7 +19,6 @@ Reverse engineering notes and external reference material live in the outer `dev
 ## Feature Docs
 
 - `FLASHING.md`: safe flash flow (`flash_ecu`) and its invariants
-- `ROM_AND_XDF.md`: XDF → ROM DB → flash pipeline data flow
 - `BACKUP.md`: backup + restore-to-stock flow
 - `TUNE_FORMAT.md`: raw BIN vs APEX container, CRC/VIN/signature stubs
 - `METRICS.md`: channels, logging, DTC, adaptations, and export formats

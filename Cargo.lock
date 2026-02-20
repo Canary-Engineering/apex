@@ -86,6 +86,7 @@ dependencies = [
  "apex-tune-format",
  "apex-uds",
  "apex-xdf",
+ "bytes",
  "jni",
  "serde",
  "serde_json",

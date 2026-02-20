@@ -9,15 +9,29 @@ use bytes::Bytes;
 
 use crate::UdsClient;
 
+/// Standard ECU identification strings read via UDS 0x22.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EcuIdStrings {
+    /// Vehicle Identification Number (17 ASCII chars).
     pub vin: Option<String>,
+    /// Currently running application software version (DID 0xF189).
     pub sw_version: Option<String>,
+    /// ECU hardware version / part number (DID 0xF191).
     pub hw_version: Option<String>,
+    /// BMW spare part number (DID 0xF187).
     pub spare_part_number: Option<String>,
+    /// ECU software number / application SW ID (DID 0xF188).
     pub ecu_sw_number: Option<String>,
+    /// Boot software identification (DID 0xF180).
     pub boot_sw_id: Option<String>,
+    /// System supplier identifier (DID 0xF18A, raw bytes).
     pub system_supplier_id: Option<Vec<u8>>,
+    /// Factory/delivery OEM software version (DID 0xF188).
+    ///
+    /// This is the application software identification — the SW version
+    /// the ECU shipped with from the factory, as opposed to `sw_version`
+    /// which reflects any post-factory updates.
+    pub factory_sw_version: Option<String>,
 }
 
 impl EcuIdStrings {
@@ -124,6 +138,7 @@ pub async fn read_ecu_id_strings<T: Transport>(
     let swn = read_did_optional(uds, dids::ECU_SW_NUMBER).await?;
     let boot = read_did_optional(uds, dids::BOOT_SW_ID).await?;
     let supplier = read_did_optional(uds, dids::SYSTEM_SUPPLIER_ID).await?;
+    let factory_sw = read_did_optional(uds, crate::data::DID_APPLICATION_SW_ID).await?;
 
     Ok(EcuIdStrings {
         vin: vin.as_deref().and_then(parse_vin),
@@ -133,6 +148,7 @@ pub async fn read_ecu_id_strings<T: Transport>(
         ecu_sw_number: swn.as_deref().and_then(to_string_lossy_or_hex),
         boot_sw_id: boot.as_deref().and_then(to_string_lossy_or_hex),
         system_supplier_id: supplier.as_deref().map(|b| b.to_vec()),
+        factory_sw_version: factory_sw.as_deref().and_then(to_string_lossy_or_hex),
     })
 }
 
@@ -159,6 +175,8 @@ mod tests {
         mock.push_ok(b"\x62\xF1\x8012345678");
         // Supplier ID (raw bytes, not ASCII)
         mock.push_ok(b"\x62\xF1\x8A\x12\x34\x56\x78");
+        // Factory SW version (DID 0xF188)
+        mock.push_ok(b"\x62\xF1\x88OEM_SW_V1");
 
         let uds = UdsClient::new(mock);
         let ids = read_ecu_id_strings(&uds).await.unwrap();
@@ -170,6 +188,7 @@ mod tests {
         assert_eq!(ids.ecu_sw_number.as_deref(), Some("8611_123"));
         assert_eq!(ids.boot_sw_id.as_deref(), Some("12345678"));
         assert_eq!(ids.system_supplier_id, Some(vec![0x12, 0x34, 0x56, 0x78]));
+        assert_eq!(ids.factory_sw_version.as_deref(), Some("OEM_SW_V1"));
     }
 
     #[tokio::test]
@@ -190,6 +209,8 @@ mod tests {
         mock.push_nrc(0x22, 0x31);
         // Supplier ID unsupported.
         mock.push_nrc(0x22, 0x31);
+        // Factory SW version unsupported.
+        mock.push_nrc(0x22, 0x31);
 
         let uds = UdsClient::new(mock);
         let ids = read_ecu_id_strings(&uds).await.unwrap();
@@ -201,5 +222,6 @@ mod tests {
         assert_eq!(ids.ecu_sw_number, None);
         assert_eq!(ids.boot_sw_id, None);
         assert_eq!(ids.system_supplier_id, None);
+        assert_eq!(ids.factory_sw_version, None);
     }
 }

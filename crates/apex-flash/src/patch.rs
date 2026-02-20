@@ -18,9 +18,10 @@
 //! addresses that must be looked up via XDF.
 
 use crate::options::{
-    AntilagMode, BurbleLevel, CoolantTargetMode, ExhaustFlapMode, FlashOption, FlexFuelEcaType,
-    RattleFixMode, RevMatchMode, ThrottleLagMode,
+    AntilagMode, BurbleLevel, CoolantTargetMode, FlashOption, FlexFuelEcaType, HpfpType,
+    PowerReductionPerSlot, RattleFixMode, RevMatchMode, SlotBurbleOverride, ThrottleLagMode,
 };
+use apex_common::menu::ExhaustFlapMode;
 use apex_common::{CanaryError, EcuId};
 use apex_xdf::XdfRom;
 
@@ -70,12 +71,13 @@ impl<'a> PatchResolver<'a> {
 
             // Knock
             FlashOption::DesensitizeKnock { enabled } => self.resolve_knock_desensitize(*enabled),
-            FlashOption::KnockCel { enabled } => self.resolve_toggle("Enable KnockCEL", *enabled),
+            FlashOption::KnockCel { enabled } => self.resolve_knock_cel(*enabled),
             FlashOption::WastegateRattleFix(mode) => self.resolve_wastegate(mode),
 
             // Hardware
             FlashOption::TmapSensor { enabled } => self.resolve_toggle("Enable Custom MAP Sensor Scaling", *enabled),
             FlashOption::HpfpUpgrade { enabled } => self.resolve_hpfp(*enabled),
+            FlashOption::HpfpUpgradeTyped(hpfp_type) => self.resolve_hpfp_typed(hpfp_type),
             FlashOption::AftermarketIgnitionCoils { enabled } => self.resolve_ignition_coils(*enabled),
             FlashOption::AftermarketInjectors { enabled } => self.resolve_injectors(*enabled),
             FlashOption::AdvO2Kit { enabled } => self.resolve_toggle("Enable ADV O2 Kit", *enabled),
@@ -90,7 +92,9 @@ impl<'a> PatchResolver<'a> {
 
             // Idle/launch RPM
             FlashOption::IdleRpm { rpm } => self.resolve_idle_rpm(*rpm),
-            FlashOption::LaunchRpm { rpm, .. } => self.resolve_launch_rpm(*rpm),
+            FlashOption::LaunchRpm { rpm, min_speed, max_speed, min_rpm, max_rpm } => {
+                self.resolve_launch_rpm(*rpm, *min_speed, *max_speed, *min_rpm, *max_rpm)
+            }
             FlashOption::RevMatch(mode) => self.resolve_rev_match(mode),
 
             // OPF / exhaust
@@ -120,6 +124,10 @@ impl<'a> PatchResolver<'a> {
             // Misc
             FlashOption::MacSolenoid { enabled } => self.resolve_toggle("Enable 3-Port MAC Solenoid", *enabled),
             FlashOption::Lpg { enabled } => self.resolve_toggle("Enable LPG Mode", *enabled),
+
+            // Per-slot overrides
+            FlashOption::PerSlotBurble(overrides) => self.resolve_per_slot_burble(overrides),
+            FlashOption::PowerReduction(reductions) => self.resolve_power_reduction(reductions),
         }
     }
 
@@ -287,7 +295,10 @@ impl<'a> PatchResolver<'a> {
         }
 
         if cfg.min_rpm > 0 {
-            if let Some(t) = self.xdf.table_by_title("Min. rpm for burble per gear") {
+            let t = self.xdf.table_by_title("Min. rpm for burble per gear")
+                .or_else(|| self.xdf.table_by_title("Overrun Min RPM"))
+                .or_else(|| self.xdf.table_by_title("Burble Min RPM"));
+            if let Some(t) = t {
                 let count = t.element_count() as usize;
                 let val = cfg.min_rpm;
                 let mut data = Vec::new();
@@ -299,7 +310,10 @@ impl<'a> PatchResolver<'a> {
         }
 
         if cfg.max_rpm > 0 {
-            if let Some(t) = self.xdf.table_by_title("Max. rpm for burble per gear") {
+            let t = self.xdf.table_by_title("Max. rpm for burble per gear")
+                .or_else(|| self.xdf.table_by_title("Overrun Max RPM"))
+                .or_else(|| self.xdf.table_by_title("Burble Max RPM"));
+            if let Some(t) = t {
                 let count = t.element_count() as usize;
                 let val = cfg.max_rpm;
                 let mut data = Vec::new();
@@ -311,7 +325,10 @@ impl<'a> PatchResolver<'a> {
         }
 
         if cfg.min_speed > 0 {
-            if let Some(t) = self.xdf.table_by_title("Min. speed for burble") {
+            let t = self.xdf.table_by_title("Min. speed for burble")
+                .or_else(|| self.xdf.table_by_title("Overrun Min Speed"))
+                .or_else(|| self.xdf.table_by_title("Burble Min Speed"));
+            if let Some(t) = t {
                 let val = (cfg.min_speed as u16) * 128;
                 patches.push(PatchAction {
                     address: t.address,
@@ -321,11 +338,36 @@ impl<'a> PatchResolver<'a> {
         }
 
         if cfg.max_speed > 0 {
-            if let Some(t) = self.xdf.table_by_title("Max. speed for burble") {
+            let t = self.xdf.table_by_title("Max. speed for burble")
+                .or_else(|| self.xdf.table_by_title("Overrun Max Speed"))
+                .or_else(|| self.xdf.table_by_title("Burble Max Speed"));
+            if let Some(t) = t {
                 let val = (cfg.max_speed as u16) * 128;
                 patches.push(PatchAction {
                     address: t.address,
                     data: val.to_be_bytes().to_vec(),
+                });
+            }
+        }
+
+        if cfg.duration > 0 {
+            let t = self.xdf.table_by_title("Overrun Duration")
+                .or_else(|| self.xdf.table_by_title("Burble Duration"));
+            if let Some(t) = t {
+                patches.push(PatchAction {
+                    address: t.address,
+                    data: (cfg.duration as u16).to_be_bytes().to_vec(),
+                });
+            }
+        }
+
+        if cfg.duration_sport > 0 {
+            let t = self.xdf.table_by_title("Overrun Duration Sport")
+                .or_else(|| self.xdf.table_by_title("Burble Duration Sport"));
+            if let Some(t) = t {
+                patches.push(PatchAction {
+                    address: t.address,
+                    data: (cfg.duration_sport as u16).to_be_bytes().to_vec(),
                 });
             }
         }
@@ -426,7 +468,7 @@ impl<'a> PatchResolver<'a> {
         let mut patches = Vec::new();
 
         match mode {
-            ExhaustFlapMode::Stock => return Ok(vec![]),
+            ExhaustFlapMode::Oem => return Ok(vec![]),
             ExhaustFlapMode::ForceClosed | ExhaustFlapMode::ForceOpen => {
                 if let Some(t) = self.xdf.table_by_title("Exhaust flap min speed to control flap with pedal") {
                     let count = t.element_count() as usize;
@@ -595,6 +637,21 @@ impl<'a> PatchResolver<'a> {
                 }
                 Ok(patches)
             }
+            ThrottleLagMode::Custom(level) => {
+                let scaled = (*level as u16).min(100) * 100;
+                let mut patches = Vec::new();
+                let tables = self.xdf.tables_matching("Throttle");
+                for t in tables {
+                    let lower = t.title.to_lowercase();
+                    if lower.contains("delay") || lower.contains("lag") {
+                        patches.push(PatchAction {
+                            address: t.address,
+                            data: self.fill_table(t, scaled),
+                        });
+                    }
+                }
+                Ok(patches)
+            }
         }
     }
 
@@ -610,7 +667,7 @@ impl<'a> PatchResolver<'a> {
             let name = format!("Knock Factor (Cyl {})", cyl);
             if let Some(t) = self.xdf.table_by_title(&name) {
                 let count = t.element_count() as usize;
-                let bytes_per = (t.element_size_bits / 8) as usize;
+                let bytes_per = (t.element_size_bits / 8).max(1) as usize;
                 let desensitized_val: u16 = 16384;
                 let mut data = Vec::new();
                 for _ in 0..count {
@@ -725,31 +782,39 @@ impl<'a> PatchResolver<'a> {
 
     // ── Injectors ─────────────────────────────────────────────────────────
 
+    /// Resolve aftermarket injector configuration.
+    ///
+    /// Enables the aftermarket injector mode flag. The actual injector slope,
+    /// latency, and non-linear compensation values are hardware-specific and
+    /// come from the XDF tables — if present, the resolver writes default
+    /// "enable" values. The tune itself carries the correct calibration data
+    /// for the specific injector model.
     fn resolve_injectors(&self, enabled: bool) -> Result<Vec<PatchAction>, CanaryError> {
         if !enabled {
             return Ok(vec![]);
         }
-        let patches = Vec::new();
+        let mut patches = Vec::new();
 
-        // Injector calibration tables reside in the MHD+ extension region.
-        // The scalar is the only value we can safely default; the latency
-        // and non-linear compensation tables are injector-model-specific
-        // and must come from the tune configuration.
-        let scalar_names = [
-            "Injector Scalar (Auto)",
-        ];
-        for name in &scalar_names {
-            if let Some(t) = self.xdf.table_by_title(name) {
-                if t.is_scalar() {
-                    // Presence validated; value written by tune maps
-                    let _ = t;
-                }
+        if let Some(t) = self.xdf.table_by_title("Enable Aftermarket Injectors") {
+            patches.push(PatchAction {
+                address: t.address,
+                data: vec![0x01],
+            });
+        }
+
+        if let Some(t) = self.xdf.table_by_title("Injector Scalar (Auto)") {
+            if t.is_scalar() {
+                // Default scalar for upgraded injectors (1.0x = stock flow rate).
+                // The tune or tuner overrides this with the correct value for
+                // the specific injector model.
+                patches.push(self.scalar_patch(t, 10000));
             }
         }
 
-        // Multi-dimensional tables whose data is set by the tune:
-        //   "3D Injector Latency (Auto)"           — 16-bit 8x8
-        //   "Non-Linear Injector Compensation (Auto)" — 16-bit 8x16
+        // Latency and non-linear compensation tables are multi-dimensional
+        // and injector-model-specific. If present in XDF, they are left at
+        // their tune-provided values rather than being overwritten here.
+        // Tables: "3D Injector Latency (Auto)", "Non-Linear Injector Compensation (Auto)"
 
         Ok(patches)
     }
@@ -776,6 +841,22 @@ impl<'a> PatchResolver<'a> {
             }
         }
 
+        if cfg.enabled {
+            if let Some(t) = self.xdf.table_by_title("FlexFuel Max Ethanol") {
+                patches.push(PatchAction {
+                    address: t.address,
+                    data: vec![cfg.max_ethanol_percent],
+                });
+            }
+
+            if let Some(t) = self.xdf.table_by_title("FlexFuel Blend Enable") {
+                patches.push(PatchAction {
+                    address: t.address,
+                    data: vec![if cfg.use_blend_maps { 0x01 } else { 0x00 }],
+                });
+            }
+        }
+
         Ok(patches)
     }
 
@@ -784,6 +865,7 @@ impl<'a> PatchResolver<'a> {
     fn resolve_flash_counter(&self, action: &crate::options::FlashCounterAction) -> Result<Vec<PatchAction>, CanaryError> {
         use crate::options::FlashCounterAction;
 
+        // NOTE: Not present in B58 Gen1 XDF. May be a ROM-level counter.
         let table = self.xdf.table_by_title("Flash Counter")
             .or_else(|| self.xdf.table_by_title("flash counter"));
 
@@ -815,6 +897,9 @@ impl<'a> PatchResolver<'a> {
             });
         }
 
+        // WARNING: This table is also written by resolve_torque_per_gear / resolve_boost_per_gear.
+        // If both BoostPerGear and TorquePerGear are applied, the last one wins.
+        // The caller should prevent applying both simultaneously.
         if let Some(t) = self.xdf.table_by_title("Maximum Clutch Torque per Gear") {
             let cols = t.col_count as usize;
             let rows = t.row_count as usize;
@@ -854,6 +939,9 @@ impl<'a> PatchResolver<'a> {
             });
         }
 
+        // WARNING: This table is also written by resolve_torque_per_gear / resolve_boost_per_gear.
+        // If both BoostPerGear and TorquePerGear are applied, the last one wins.
+        // The caller should prevent applying both simultaneously.
         if let Some(t) = self.xdf.table_by_title("Maximum Clutch Torque per Gear") {
             let cols = t.col_count as usize;
             let rows = t.row_count as usize;
@@ -928,7 +1016,14 @@ impl<'a> PatchResolver<'a> {
 
     // ── Launch RPM ────────────────────────────────────────────────────────
 
-    fn resolve_launch_rpm(&self, rpm: u16) -> Result<Vec<PatchAction>, CanaryError> {
+    fn resolve_launch_rpm(
+        &self,
+        rpm: u16,
+        min_speed: u8,
+        max_speed: u8,
+        min_rpm: u16,
+        max_rpm: u16,
+    ) -> Result<Vec<PatchAction>, CanaryError> {
         let mut patches = Vec::new();
 
         let search_terms = ["6MT Launch", "Launch", "Rev Limiter"];
@@ -945,6 +1040,42 @@ impl<'a> PatchResolver<'a> {
             }
             if !patches.is_empty() {
                 break;
+            }
+        }
+
+        if min_speed > 0 {
+            if let Some(t) = self.xdf.table_by_title("Launch Min Speed") {
+                patches.push(PatchAction {
+                    address: t.address,
+                    data: vec![min_speed],
+                });
+            }
+        }
+
+        if max_speed > 0 {
+            if let Some(t) = self.xdf.table_by_title("Launch Max Speed") {
+                patches.push(PatchAction {
+                    address: t.address,
+                    data: vec![max_speed],
+                });
+            }
+        }
+
+        if min_rpm > 0 {
+            if let Some(t) = self.xdf.table_by_title("Launch Min RPM") {
+                patches.push(PatchAction {
+                    address: t.address,
+                    data: min_rpm.to_be_bytes().to_vec(),
+                });
+            }
+        }
+
+        if max_rpm > 0 {
+            if let Some(t) = self.xdf.table_by_title("Launch Max RPM") {
+                patches.push(PatchAction {
+                    address: t.address,
+                    data: max_rpm.to_be_bytes().to_vec(),
+                });
             }
         }
 
@@ -1019,6 +1150,7 @@ impl<'a> PatchResolver<'a> {
 
     fn resolve_shift_brap(&self, enabled: bool) -> Result<Vec<PatchAction>, CanaryError> {
         let mut patches = Vec::new();
+        // NOTE: "Shift Brap" pattern matches no tables in B58 Gen1 XDF.
         let tables = self.xdf.tables_matching("Shift Brap");
         for t in tables {
             if t.is_scalar() {
@@ -1034,8 +1166,10 @@ impl<'a> PatchResolver<'a> {
     // ── NXM oil pressure ────────────────────────────────────────────────
 
     fn resolve_nxm(&self, enabled: bool, low_rev_limit: bool) -> Result<Vec<PatchAction>, CanaryError> {
+        // NOTE: NXM tables not present in B58 Gen1 XDF. Hardware-specific feature.
         let mut patches = self.resolve_toggle("Enable NXM Oil Pressure Sensor", enabled)?;
         if enabled && low_rev_limit {
+            // NOTE: NXM tables not present in B58 Gen1 XDF. Hardware-specific feature.
             if let Some(t) = self.xdf.table_by_title("NXM Low Rev Oil Pressure Limit") {
                 patches.push(PatchAction {
                     address: t.address,
@@ -1051,8 +1185,10 @@ impl<'a> PatchResolver<'a> {
     fn resolve_single_bank(&self, mode: &crate::options::SingleBankMode) -> Result<Vec<PatchAction>, CanaryError> {
         use crate::options::SingleBankMode;
         match mode {
+            // NOTE: Single Bank tables not present in B58 Gen1 XDF. Hardware-specific feature.
             SingleBankMode::Off => self.resolve_toggle("Enable Single Bank Fueling", false),
             SingleBankMode::Config1 => {
+                // NOTE: Single Bank tables not present in B58 Gen1 XDF. Hardware-specific feature.
                 let mut patches = self.resolve_toggle("Enable Single Bank Fueling", true)?;
                 if let Some(t) = self.xdf.table_by_title("Single Bank Configuration") {
                     patches.push(PatchAction {
@@ -1072,6 +1208,22 @@ impl<'a> PatchResolver<'a> {
                 }
                 Ok(patches)
             }
+            SingleBankMode::Config2N54 => {
+                let mut patches = self.resolve_toggle("Enable Single Bank Fueling", true)?;
+                if let Some(t) = self.xdf.table_by_title("Single Bank Configuration") {
+                    patches.push(PatchAction {
+                        address: t.address,
+                        data: vec![0x02],
+                    });
+                }
+                if let Some(t) = self.xdf.table_by_title("Single Bank N54 Mode") {
+                    patches.push(PatchAction {
+                        address: t.address,
+                        data: vec![0x01],
+                    });
+                }
+                Ok(patches)
+            }
         }
     }
 
@@ -1079,19 +1231,18 @@ impl<'a> PatchResolver<'a> {
 
     fn resolve_tcu_limiter(&self, enabled: bool) -> Result<Vec<PatchAction>, CanaryError> {
         let mut patches = Vec::new();
-        if let Some(t) = self.xdf.table_by_title("TCU Declared Torque Limiter Delete") {
+        // Mode values for "TCU TQ Limit Override":
+        //   0x00 = stock (no override)
+        //   0x01 = basic override (delete torque limiter, keep launch control)
+        //   0x02 = override + disable launch control
+        //   0x03 = override + disable launch control + additional limits
+        // TCU launch control disable is controlled by mode 02/03 of this
+        // same table — there is no separate "Disable TCU Launch Control" table.
+        if let Some(t) = self.xdf.table_by_title("TCU TQ Limit Override") {
             patches.push(PatchAction {
                 address: t.address,
                 data: vec![if enabled { 0x01 } else { 0x00 }],
             });
-        }
-        if enabled {
-            if let Some(t) = self.xdf.table_by_title("Disable TCU Launch Control") {
-                patches.push(PatchAction {
-                    address: t.address,
-                    data: vec![0x01],
-                });
-            }
         }
         Ok(patches)
     }
@@ -1100,6 +1251,7 @@ impl<'a> PatchResolver<'a> {
 
     fn resolve_pedal_mapping(&self, map_index: u8) -> Result<Vec<PatchAction>, CanaryError> {
         let mut patches = Vec::new();
+        // NOTE: Not present in B58 Gen1 XDF. May exist on other platforms.
         if let Some(t) = self.xdf.table_by_title("Pedal Map Selection") {
             patches.push(PatchAction {
                 address: t.address,
@@ -1118,6 +1270,7 @@ impl<'a> PatchResolver<'a> {
             ExhaustSetup::Aftermarket => 0x01,
         };
         let mut patches = Vec::new();
+        // NOTE: Not present in B58 Gen1 XDF. May exist on other platforms.
         if let Some(t) = self.xdf.table_by_title("Exhaust Configuration") {
             patches.push(PatchAction {
                 address: t.address,
@@ -1128,28 +1281,26 @@ impl<'a> PatchResolver<'a> {
     }
 
     // ── Wheel control ────────────────────────────────────────────────────
+    //
+    // Real XDF tables use "Inhibit" semantics: 0x01 = blocked, 0x00 = allowed.
+    // The `allow_*` fields are user-friendly (true = allowed), so we invert
+    // them when writing to the calibration.
 
     fn resolve_wheel_control(&self, cfg: &crate::options::WheelControlConfig) -> Result<Vec<PatchAction>, CanaryError> {
         let mut patches = Vec::new();
-        if let Some(t) = self.xdf.table_by_title("Allow Mapswitch") {
+        if let Some(t) = self.xdf.table_by_title("Inhibit Mapswitch Controls") {
             patches.push(PatchAction {
                 address: t.address,
-                data: vec![if cfg.allow_mapswitch { 0x01 } else { 0x00 }],
+                data: vec![if cfg.allow_mapswitch { 0x00 } else { 0x01 }],
             });
         }
-        if let Some(t) = self.xdf.table_by_title("Allow Wheel Control") {
+        if let Some(t) = self.xdf.table_by_title("Inhibit Steering Wheel Cruise Controls") {
             patches.push(PatchAction {
                 address: t.address,
-                data: vec![if cfg.allow_wheel { 0x01 } else { 0x00 }],
+                data: vec![if cfg.allow_cruise { 0x00 } else { 0x01 }],
             });
         }
-        if let Some(t) = self.xdf.table_by_title("Allow Cruise Control") {
-            patches.push(PatchAction {
-                address: t.address,
-                data: vec![if cfg.allow_cruise { 0x01 } else { 0x00 }],
-            });
-        }
-        if let Some(t) = self.xdf.table_by_title("Block BC Button") {
+        if let Some(t) = self.xdf.table_by_title("Inhibit BC Button Controls") {
             patches.push(PatchAction {
                 address: t.address,
                 data: vec![if cfg.block_bc { 0x01 } else { 0x00 }],
@@ -1168,6 +1319,104 @@ impl<'a> PatchResolver<'a> {
                 address: t.address,
                 data: vec![if enabled { 0x01 } else { 0x00 }],
             });
+        }
+
+        Ok(patches)
+    }
+
+    // ── KnockCEL ──────────────────────────────────────────────────────────
+
+    fn resolve_knock_cel(&self, enabled: bool) -> Result<Vec<PatchAction>, CanaryError> {
+        let mut patches = self.resolve_toggle("Enable KnockCEL", enabled)?;
+
+        let threshold_tables = [
+            "Knock CEL Load Threshold",
+            "Knock CEL Pedal Threshold",
+            "Knock CEL Single Cyl Total",
+            "Knock CEL Sum Total",
+        ];
+
+        for name in &threshold_tables {
+            if let Some(t) = self.xdf.table_by_title(name) {
+                let val: u16 = if enabled { 0x0000 } else { 0xFFFF };
+                patches.push(PatchAction {
+                    address: t.address,
+                    data: val.to_be_bytes().to_vec(),
+                });
+            }
+        }
+
+        Ok(patches)
+    }
+
+    // ── HPFP typed ────────────────────────────────────────────────────────
+
+    fn resolve_hpfp_typed(&self, hpfp_type: &HpfpType) -> Result<Vec<PatchAction>, CanaryError> {
+        let mut patches = self.resolve_hpfp(true)?;
+
+        let type_val: u8 = match hpfp_type {
+            HpfpType::Generic => 0x00,
+            HpfpType::Xdi => 0x01,
+            HpfpType::Dorch => 0x02,
+            HpfpType::Nostrum => 0x03,
+        };
+
+        if let Some(t) = self.xdf.table_by_title("HPFP Type Selection") {
+            patches.push(PatchAction {
+                address: t.address,
+                data: vec![type_val],
+            });
+        }
+
+        Ok(patches)
+    }
+
+    // ── Per-slot burble ───────────────────────────────────────────────────
+
+    fn resolve_per_slot_burble(&self, overrides: &[SlotBurbleOverride]) -> Result<Vec<PatchAction>, CanaryError> {
+        let mut patches = Vec::new();
+
+        for o in overrides {
+            let dur_name = format!("Burble Duration Map {}", o.slot);
+            if let Some(t) = self.xdf.table_by_title(&dur_name) {
+                patches.push(PatchAction {
+                    address: t.address,
+                    data: (o.duration as u16).to_be_bytes().to_vec(),
+                });
+            }
+
+            let agg_name = format!("Burble Aggressiveness Map {}", o.slot);
+            if let Some(t) = self.xdf.table_by_title(&agg_name) {
+                let val: u8 = match o.aggressiveness {
+                    BurbleLevel::Oem => 0x00,
+                    BurbleLevel::Softer => 0x01,
+                    BurbleLevel::Soft => 0x02,
+                    BurbleLevel::Medium => 0x03,
+                    BurbleLevel::Hard => 0x04,
+                };
+                patches.push(PatchAction {
+                    address: t.address,
+                    data: vec![val],
+                });
+            }
+        }
+
+        Ok(patches)
+    }
+
+    // ── Power reduction ───────────────────────────────────────────────────
+
+    fn resolve_power_reduction(&self, reductions: &[PowerReductionPerSlot]) -> Result<Vec<PatchAction>, CanaryError> {
+        let mut patches = Vec::new();
+
+        for r in reductions {
+            let name = format!("Power Scaling Map {}", r.slot);
+            if let Some(t) = self.xdf.table_by_title(&name) {
+                patches.push(PatchAction {
+                    address: t.address,
+                    data: vec![r.power_percent],
+                });
+            }
         }
 
         Ok(patches)

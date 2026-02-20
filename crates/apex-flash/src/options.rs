@@ -8,6 +8,8 @@
 //!
 use serde::{Deserialize, Serialize};
 
+use apex_common;
+
 /// A flash option that can be applied during a calibration flash.
 ///
 /// Options are engine/ROM-specific. The app presents available options
@@ -28,7 +30,7 @@ pub enum FlashOption {
     ColdStartReduction { enabled: bool },
     /// Exhaust flap control (stock / open in sport / always open).
     /// Key: FlashOpt_FlapOpenSport
-    ExhaustFlap(ExhaustFlapMode),
+    ExhaustFlap(apex_common::ExhaustFlapMode),
     /// Startup roar — aggressive engine sound at startup.
     /// Key: FlashOpt_Roar
     StartupRoar { enabled: bool },
@@ -166,6 +168,16 @@ pub enum FlashOption {
     /// Key: FlashOpt_FlexfuelEnable, FlashOpt_FlexECA, FlashOpt_FlexCANBUSECA
     FlexFuel(FlexFuelConfig),
 
+    // ── Per-slot overrides ──────────────────────────────────────────
+    /// Per-slot burble overrides (applied on top of base BurbleConfig).
+    PerSlotBurble(Vec<SlotBurbleOverride>),
+    /// Per-slot power reduction.
+    PowerReduction(Vec<PowerReductionPerSlot>),
+
+    // ── HPFP typed ────────────────────────────────────────────────────
+    /// HPFP upgrade with type selection.
+    HpfpUpgradeTyped(HpfpType),
+
     // ── MultiMap / map switching ─────────────────────────────────────
     /// Active map slot (MultiMap default).
     /// Key: Map_current, Map_X
@@ -202,6 +214,7 @@ pub enum FlashOption {
     /// Standstill launch enablement.
     /// Key: FlashOpt_EnableStandstill
     EnableStandstill { enabled: bool },
+
 }
 
 // ---------------------------------------------------------------------------
@@ -244,17 +257,6 @@ pub enum BurbleLevel {
     Hard,
 }
 
-/// Exhaust flap control modes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum ExhaustFlapMode {
-    /// Stock behavior -- ECU controls flap based on load/RPM.
-    Stock,
-    /// Force closed -- flap permanently closed regardless of drive mode.
-    ForceClosed,
-    /// Force open -- flap permanently open regardless of drive mode.
-    ForceOpen,
-}
-
 /// Antilag modes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum AntilagMode {
@@ -284,6 +286,8 @@ pub enum ThrottleLagMode {
     Stock,
     /// No lag — immediate throttle response.
     NoLag,
+    /// Custom sensitivity level (0–100, where 100 = most reactive).
+    Custom(u8),
 }
 
 /// Rev match mode (per drive mode).
@@ -312,6 +316,9 @@ pub enum SingleBankMode {
     Config1,
     /// Config 2 — alternate sensor layout.
     Config2,
+    /// Config 2 N54-specific — alternate sensor layout for N54 single turbo conversions.
+    /// Key: FlashOpt_SingleBankON2N54
+    Config2N54,
 }
 
 /// Exhaust configuration (OEM vs aftermarket).
@@ -334,16 +341,36 @@ pub enum RattleFixMode {
     LessLag,
 }
 
-/// Steering wheel / live control configuration.
+/// Steering wheel / MHD+ live control permissions.
+///
+/// Controls which steering wheel buttons are allowed to interact with MHD+
+/// features (map switching, antilag, menu system). These map to "Inhibit *"
+/// tables in the MHD+ extension region of the calibration. The XDF tables
+/// use inverted logic: writing `0x01` **blocks** the control, `0x00` allows it.
+///
+/// # B58 Gen1 XDF table mapping
+///
+/// | Field              | XDF table name                           | Address    |
+/// |--------------------|------------------------------------------|------------|
+/// | `allow_mapswitch`  | `Inhibit Mapswitch Controls`             | `0x7104D5` |
+/// | `allow_cruise`     | `Inhibit Steering Wheel Cruise Controls` | `0x7104D0` |
+/// | `block_bc`         | `Inhibit BC Button Controls`             | `0x7104D1` |
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WheelControlConfig {
-    /// Allow mapswitch via steering wheel.
+    /// Allow mapswitch via steering wheel buttons.
+    ///
+    /// When `true`, writes `0x00` to "Inhibit Mapswitch Controls" (allow).
+    /// When `false`, writes `0x01` (inhibit — keeps wheel active for antilag only).
     pub allow_mapswitch: bool,
-    /// Allow wheel button controls (general).
-    pub allow_wheel: bool,
-    /// Allow cruise control button.
+    /// Allow cruise control stalk/button to trigger MHD+ features.
+    ///
+    /// When `true`, writes `0x00` to "Inhibit Steering Wheel Cruise Controls" (allow).
+    /// When `false`, writes `0x01` (inhibit).
     pub allow_cruise: bool,
-    /// Block BC (board computer) button.
+    /// Block BC (board computer) button from triggering MHD+ features.
+    ///
+    /// When `true`, writes `0x01` to "Inhibit BC Button Controls" (block).
+    /// When `false`, writes `0x00` (allow BC button).
     pub block_bc: bool,
 }
 
@@ -376,4 +403,351 @@ pub enum FlexFuelEcaType {
     Standard,
     /// CANBUS ECA (digital, e.g. Motiv ReFlex).
     CanBus,
+}
+
+/// Per-slot burble configuration override.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SlotBurbleOverride {
+    /// Map slot (1-based).
+    pub slot: u8,
+    /// Burble duration override for this slot (0 = disabled).
+    pub duration: u8,
+    /// Burble aggressiveness override for this slot.
+    pub aggressiveness: BurbleLevel,
+}
+
+/// Per-slot power reduction (HP scaling).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PowerReductionPerSlot {
+    /// Map slot (1-based).
+    pub slot: u8,
+    /// Power percentage (100 = full power, 50 = half, etc.).
+    pub power_percent: u8,
+}
+
+/// HPFP (high-pressure fuel pump) upgrade type.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum HpfpType {
+    /// XDI HPFP upgrade.
+    Xdi,
+    /// Dorch HPFP upgrade.
+    Dorch,
+    /// Nostrum HPFP upgrade.
+    Nostrum,
+    /// Generic / unspecified HPFP upgrade.
+    Generic,
+}
+
+// ---------------------------------------------------------------------------
+// Flash option validation
+// ---------------------------------------------------------------------------
+
+/// Describes why a flash option cannot be applied to the current tune/map.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum FlashOptionConflict {
+    /// Boost per gear is already baked into the custom tune.
+    /// Applying it again via flash options would double the effect.
+    /// Key: FlashOpt_BPGInTune
+    BoostPerGearAlreadyInTune,
+    /// FlexFuel is only available on pump gas OTS maps.
+    /// Key: FlashOpt_FlexOnlyPump
+    FlexFuelOnlyPumpMaps,
+    /// FlexFuel is only available on MHD+ MultiMap or custom tuner maps.
+    /// Key: FlashOpt_FlexOnlyMultimapOrTuner
+    FlexFuelOnlyMultimapOrTuner,
+    /// The Motiv ReFlex CANBUS ECA is already configured in the custom tune.
+    /// Key: FlashOpt_FlexReflexSetInTune
+    ReflexAlreadyConfiguredInTune,
+    /// A MultiMap flash is required for this feature.
+    /// Key: Map_NeedMultimap
+    MultiMapRequired,
+    /// This option is not compatible with Backend Flash (BEF) maps.
+    /// Key: FlashOpt_NotForBEF
+    NotCompatibleWithBef,
+}
+
+impl std::fmt::Display for FlashOptionConflict {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::BoostPerGearAlreadyInTune => {
+                write!(f, "Contact your tuner, map already has boost per gear.")
+            }
+            Self::FlexFuelOnlyPumpMaps => {
+                write!(f, "FlexFuel available for OTS pump gas maps only.")
+            }
+            Self::FlexFuelOnlyMultimapOrTuner => {
+                write!(f, "FlexFuel available for OTS MHD+ MultiMap only.")
+            }
+            Self::ReflexAlreadyConfiguredInTune => {
+                write!(f, "Motiv ReFlex has been configured as the CANBUS ECA in your custom tune.")
+            }
+            Self::MultiMapRequired => {
+                write!(f, "Flash a MultiMap to have access to this feature.")
+            }
+            Self::NotCompatibleWithBef => {
+                write!(f, "This option is not compatible with Backend Flash maps.")
+            }
+        }
+    }
+}
+
+/// Context about the current tune/map, used to validate flash option applicability.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TuneContext {
+    /// Whether the loaded tune is an OTS (off-the-shelf) map.
+    pub is_ots: bool,
+    /// Whether the loaded tune is a Backend Flash (BEF / JB4) map.
+    pub is_bef: bool,
+    /// Whether the loaded tune is a custom (third-party tuner) map.
+    pub is_custom_tune: bool,
+    /// Whether the tune already has boost-per-gear tables baked in.
+    pub has_bpg_in_tune: bool,
+    /// Whether the tune already has the Motiv ReFlex CANBUS ECA configured.
+    pub has_reflex_in_tune: bool,
+    /// Whether a MultiMap has been flashed.
+    pub is_multimap: bool,
+    /// Whether all map slots are pump gas (no ethanol OTS maps).
+    pub all_slots_pump_gas: bool,
+}
+
+impl Default for TuneContext {
+    fn default() -> Self {
+        Self {
+            is_ots: false,
+            is_bef: false,
+            is_custom_tune: false,
+            has_bpg_in_tune: false,
+            has_reflex_in_tune: false,
+            is_multimap: false,
+            all_slots_pump_gas: true,
+        }
+    }
+}
+
+/// Validate a flash option against the current tune context.
+///
+/// Returns a list of conflicts. An empty list means the option is valid.
+pub fn validate_option(opt: &FlashOption, ctx: &TuneContext) -> Vec<FlashOptionConflict> {
+    let mut conflicts = Vec::new();
+
+    match opt {
+        FlashOption::BoostPerGear { .. } if ctx.has_bpg_in_tune => {
+            conflicts.push(FlashOptionConflict::BoostPerGearAlreadyInTune);
+        }
+
+        FlashOption::FlexFuel(cfg) if cfg.enabled => {
+            if ctx.is_ots && !ctx.all_slots_pump_gas {
+                conflicts.push(FlashOptionConflict::FlexFuelOnlyPumpMaps);
+            }
+            if ctx.is_ots && !ctx.is_multimap && !ctx.is_custom_tune {
+                conflicts.push(FlashOptionConflict::FlexFuelOnlyMultimapOrTuner);
+            }
+            if cfg.eca_type == FlexFuelEcaType::CanBus && ctx.has_reflex_in_tune {
+                conflicts.push(FlashOptionConflict::ReflexAlreadyConfiguredInTune);
+            }
+        }
+
+        FlashOption::ActiveMapSlot { .. }
+        | FlashOption::PerSlotBurble(_)
+        | FlashOption::PowerReduction(_)
+            if !ctx.is_multimap =>
+        {
+            conflicts.push(FlashOptionConflict::MultiMapRequired);
+        }
+
+        FlashOption::WheelControl(_) | FlashOption::RadioOffDuringMapswitch { .. }
+            if !ctx.is_multimap =>
+        {
+            conflicts.push(FlashOptionConflict::MultiMapRequired);
+        }
+
+        _ => {}
+    }
+
+    if ctx.is_bef {
+        let bef_incompatible = matches!(
+            opt,
+            FlashOption::Antilag(_)
+                | FlashOption::BoostPerGear { .. }
+                | FlashOption::TorquePerGear { .. }
+                | FlashOption::WheelControl(_)
+                | FlashOption::ActiveMapSlot { .. }
+                | FlashOption::PerSlotBurble(_)
+                | FlashOption::PowerReduction(_)
+        );
+        if bef_incompatible {
+            conflicts.push(FlashOptionConflict::NotCompatibleWithBef);
+        }
+    }
+
+    conflicts
+}
+
+/// Validate all flash options and return any conflicts found.
+///
+/// Returns an empty vec if all options are valid for the current tune context.
+pub fn validate_all_options(
+    options: &[FlashOption],
+    ctx: &TuneContext,
+) -> Vec<(usize, FlashOptionConflict)> {
+    let mut all_conflicts = Vec::new();
+    for (i, opt) in options.iter().enumerate() {
+        for conflict in validate_option(opt, ctx) {
+            all_conflicts.push((i, conflict));
+        }
+    }
+    all_conflicts
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validate_bpg_in_tune_conflict() {
+        let ctx = TuneContext {
+            has_bpg_in_tune: true,
+            ..Default::default()
+        };
+        let opt = FlashOption::BoostPerGear {
+            gear_values: vec![20, 20, 20, 20, 20, 20],
+        };
+        let conflicts = validate_option(&opt, &ctx);
+        assert_eq!(conflicts.len(), 1);
+        assert_eq!(conflicts[0], FlashOptionConflict::BoostPerGearAlreadyInTune);
+    }
+
+    #[test]
+    fn validate_bpg_no_conflict_when_clean() {
+        let ctx = TuneContext::default();
+        let opt = FlashOption::BoostPerGear {
+            gear_values: vec![20, 20, 20, 20, 20, 20],
+        };
+        assert!(validate_option(&opt, &ctx).is_empty());
+    }
+
+    #[test]
+    fn validate_flexfuel_pump_only() {
+        let ctx = TuneContext {
+            is_ots: true,
+            all_slots_pump_gas: false,
+            ..Default::default()
+        };
+        let opt = FlashOption::FlexFuel(FlexFuelConfig {
+            enabled: true,
+            eca_type: FlexFuelEcaType::Standard,
+            max_ethanol_percent: 85,
+            use_blend_maps: true,
+        });
+        let conflicts = validate_option(&opt, &ctx);
+        assert!(conflicts.contains(&FlashOptionConflict::FlexFuelOnlyPumpMaps));
+    }
+
+    #[test]
+    fn validate_reflex_already_in_tune() {
+        let ctx = TuneContext {
+            has_reflex_in_tune: true,
+            ..Default::default()
+        };
+        let opt = FlashOption::FlexFuel(FlexFuelConfig {
+            enabled: true,
+            eca_type: FlexFuelEcaType::CanBus,
+            max_ethanol_percent: 85,
+            use_blend_maps: true,
+        });
+        let conflicts = validate_option(&opt, &ctx);
+        assert!(conflicts.contains(&FlashOptionConflict::ReflexAlreadyConfiguredInTune));
+    }
+
+    #[test]
+    fn validate_multimap_required_for_map_slot() {
+        let ctx = TuneContext {
+            is_multimap: false,
+            ..Default::default()
+        };
+        let opt = FlashOption::ActiveMapSlot { slot: 2 };
+        let conflicts = validate_option(&opt, &ctx);
+        assert!(conflicts.contains(&FlashOptionConflict::MultiMapRequired));
+    }
+
+    #[test]
+    fn validate_multimap_ok_when_present() {
+        let ctx = TuneContext {
+            is_multimap: true,
+            ..Default::default()
+        };
+        let opt = FlashOption::ActiveMapSlot { slot: 2 };
+        assert!(validate_option(&opt, &ctx).is_empty());
+    }
+
+    #[test]
+    fn validate_bef_incompatible_options() {
+        let ctx = TuneContext {
+            is_bef: true,
+            ..Default::default()
+        };
+        let opt = FlashOption::Antilag(AntilagMode::On);
+        let conflicts = validate_option(&opt, &ctx);
+        assert!(conflicts.contains(&FlashOptionConflict::NotCompatibleWithBef));
+    }
+
+    #[test]
+    fn validate_bef_compatible_options() {
+        let ctx = TuneContext {
+            is_bef: true,
+            ..Default::default()
+        };
+        let opt = FlashOption::VmaxRemoval { enabled: true };
+        assert!(validate_option(&opt, &ctx).is_empty());
+    }
+
+    #[test]
+    fn validate_all_returns_indexed_conflicts() {
+        let ctx = TuneContext {
+            has_bpg_in_tune: true,
+            is_multimap: false,
+            ..Default::default()
+        };
+        let opts = vec![
+            FlashOption::VmaxRemoval { enabled: true },
+            FlashOption::BoostPerGear { gear_values: vec![20] },
+            FlashOption::ActiveMapSlot { slot: 2 },
+        ];
+        let conflicts = validate_all_options(&opts, &ctx);
+        assert_eq!(conflicts.len(), 2);
+        assert_eq!(conflicts[0].0, 1); // BPG at index 1
+        assert_eq!(conflicts[1].0, 2); // MultiMap at index 2
+    }
+
+    #[test]
+    fn conflict_display_messages() {
+        assert!(format!("{}", FlashOptionConflict::BoostPerGearAlreadyInTune)
+            .contains("already has boost per gear"));
+        assert!(format!("{}", FlashOptionConflict::FlexFuelOnlyPumpMaps)
+            .contains("pump gas maps only"));
+        assert!(format!("{}", FlashOptionConflict::MultiMapRequired)
+            .contains("MultiMap"));
+        assert!(format!("{}", FlashOptionConflict::NotCompatibleWithBef)
+            .contains("Backend Flash"));
+    }
+
+    #[test]
+    fn single_bank_n54_variant_exists() {
+        let mode = SingleBankMode::Config2N54;
+        let json = serde_json::to_string(&mode).unwrap();
+        let decoded: SingleBankMode = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded, SingleBankMode::Config2N54);
+    }
+
+    #[test]
+    fn tune_context_default_is_clean() {
+        let ctx = TuneContext::default();
+        assert!(!ctx.is_ots);
+        assert!(!ctx.is_bef);
+        assert!(!ctx.is_custom_tune);
+        assert!(!ctx.has_bpg_in_tune);
+        assert!(!ctx.has_reflex_in_tune);
+        assert!(!ctx.is_multimap);
+        assert!(ctx.all_slots_pump_gas);
+    }
 }

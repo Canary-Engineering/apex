@@ -11,5 +11,10 @@ pub const START_ROUTINE: u8 = 0x01;
 /// Sub-function: Stop routine.
 pub const STOP_ROUTINE: u8 = 0x02;
 
-/// Routine ID for set active map (placeholder; replace with RE value).
+/// Routine ID for set active map.
+///
+/// **Placeholder** (`0xFF00`) — real routine IDs are ROM-specific and must
+/// be discovered via reverse engineering. Note that MHD+ may use
+/// [`super::memory::RAM_ACTIVE_MAP_SLOT`] via WriteMemoryByAddress (0x3D)
+/// instead of RoutineControl for runtime map switching.
 pub const ROUTINE_ID_SET_ACTIVE_MAP: u16 = 0xFF00;

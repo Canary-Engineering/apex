@@ -23,8 +23,12 @@ pub mod checksum_fix;
 #[cfg(feature = "dangerous-unlock-ops")]
 #[path = "restricted.rs"]
 pub mod dangerous;
+pub mod mapswitch_base;
+pub mod multimap_compose;
+pub mod option_meta;
 pub mod options;
 pub mod patch;
+pub mod post_flash;
 pub mod recovery;
 pub mod session;
 pub mod stock;
@@ -199,6 +203,76 @@ fn update_recovery_point(
     };
     recovery::save_recovery_point(base_dir, &state)?;
     Ok(())
+}
+
+/// Detect the appropriate write type based on the tune data size
+/// and ECU memory map.
+///
+/// - **Map Write**: tune data matches calibration sector size only.
+/// - **Long Write**: tune data matches calibration + program sector.
+/// - **Full Write**: tune data matches full flash extent.
+///
+/// Returns `None` if the tune data size doesn't match any known layout.
+pub fn detect_write_type(tune_data_len: usize, memory_map: &EcuMemoryMap) -> Option<WriteType> {
+    let cal = memory_map.calibration_sector()?;
+
+    if tune_data_len == cal.size as usize {
+        return Some(WriteType::Map);
+    }
+
+    if let Some(program) = memory_map.program_sector() {
+        let long_size = (cal.size + program.size) as usize;
+        if tune_data_len == long_size {
+            return Some(WriteType::Long);
+        }
+    }
+
+    let full_size = memory_map.flash_size as usize;
+    if tune_data_len == full_size {
+        return Some(WriteType::Full);
+    }
+
+    None
+}
+
+/// Check if a battery charger is recommended for the given write type.
+///
+/// Full and Long writes take significantly longer and risk voltage drop.
+/// Map writes are short enough to be safe without a charger.
+pub fn battery_charger_recommended(write_type: WriteType) -> bool {
+    matches!(write_type, WriteType::Full | WriteType::Long)
+}
+
+/// Generate pre-flash warnings for the user based on write type.
+///
+/// Returns estimated duration, user instructions, and whether a battery
+/// charger is recommended. The app should display these before flashing.
+pub fn pre_flash_warnings(write_type: WriteType) -> apex_common::PreFlashWarnings {
+    let charger = battery_charger_recommended(write_type);
+    let duration = match write_type {
+        WriteType::Map | WriteType::StockMap => "1-3 minutes",
+        WriteType::Long => "5-10 minutes",
+        WriteType::Full => "10-20 minutes",
+        WriteType::StockEraseUnlock | WriteType::StockKeepUnlock => "5-15 minutes",
+    };
+
+    let mut instructions = vec![
+        "Ignition ON, Engine OFF".to_string(),
+        "All cabin accessories and climate OFF".to_string(),
+        "Headlights OFF".to_string(),
+    ];
+
+    if charger {
+        instructions.push("Battery charger connected (recommended for this write type)".to_string());
+    }
+
+    instructions.push("Device in Airplane Mode + WiFi enabled (if using WiFi adapter)".to_string());
+
+    apex_common::PreFlashWarnings {
+        charger_recommended: charger,
+        estimated_duration: duration.to_string(),
+        user_instructions: instructions,
+    }
 }
 
 fn write_plan_for(map: &EcuMemoryMap, write_type: WriteType) -> Result<WritePlan, CanaryError> {
@@ -487,6 +561,23 @@ pub async fn flash_ecu<T: Transport>(
         "Communicating with the DME...",
     );
 
+    // -- Save ECU coding before entering programming session --
+    emit_progress(
+        progress,
+        ProgressPhase::Connecting,
+        0,
+        0,
+        "Reading ECU coding...",
+    );
+    let saved_coding = match uds.read_coding().await {
+        Ok(coding) => Some(coding),
+        Err(e) => {
+            tracing::warn!("Failed to read coding (non-fatal): {e}");
+            warnings.push(format!("Could not read ECU coding: {e}"));
+            None
+        }
+    };
+
     // -- Phase 1: Enter programming session --
     emit_progress(
         progress,
@@ -678,6 +769,22 @@ pub async fn flash_ecu<T: Transport>(
                 expected: expected_checksum,
                 actual,
             });
+        }
+    }
+
+    // -- Post-flash sequence: default session, clear DTCs, restore coding --
+    emit_progress(
+        progress,
+        ProgressPhase::Connecting,
+        0,
+        0,
+        "Post-flash cleanup...",
+    );
+    match post_flash::post_flash_sequence(uds, saved_coding.as_ref(), progress).await {
+        Ok(msgs) => warnings.extend(msgs),
+        Err(e) => {
+            tracing::warn!("Post-flash sequence failed (non-fatal): {e}");
+            warnings.push(format!("Post-flash sequence failed: {e}"));
         }
     }
 
@@ -1201,6 +1308,8 @@ mod tests {
     #[tokio::test]
     async fn flash_nrc_during_session_enter() {
         let mock = MockTransport::new();
+        // Pre-flash coding read (NRC 0x31 = no coding data)
+        mock.push_nrc(0x22, 0x31);
         // Script a NRC (conditions not correct) for DiagnosticSessionControl
         mock.push_nrc(0x10, 0x22);
 
@@ -1280,6 +1389,165 @@ mod tests {
             let decoded: options::FlashOption = serde_json::from_str(&json).expect("deserialize");
             let json2 = serde_json::to_string(&decoded).expect("re-serialize");
             assert_eq!(json, json2, "roundtrip mismatch for {opt:?}");
+        }
+    }
+
+    // -- detect_write_type tests ------------------------------------------------
+
+    #[test]
+    fn detect_write_type_b58_map() {
+        let ecu_type = EcuType::from_engine_family(EngineFamily::B58);
+        let map = ecu_type.memory_map();
+        let cal_size = map.calibration_sector().unwrap().size as usize;
+        assert_eq!(
+            detect_write_type(cal_size, &map),
+            Some(WriteType::Map),
+        );
+    }
+
+    #[test]
+    fn detect_write_type_b58_full() {
+        let ecu_type = EcuType::from_engine_family(EngineFamily::B58);
+        let map = ecu_type.memory_map();
+        let full_size = map.flash_size as usize;
+        assert_eq!(
+            detect_write_type(full_size, &map),
+            Some(WriteType::Full),
+        );
+    }
+
+    #[test]
+    fn detect_write_type_b58_unknown() {
+        let ecu_type = EcuType::from_engine_family(EngineFamily::B58);
+        let map = ecu_type.memory_map();
+        assert_eq!(detect_write_type(42, &map), None);
+    }
+
+    #[test]
+    fn detect_write_type_n55_map() {
+        let ecu_type = EcuType::from_engine_family(EngineFamily::N55);
+        let map = ecu_type.memory_map();
+        let cal_size = map.calibration_sector().unwrap().size as usize;
+        assert_eq!(
+            detect_write_type(cal_size, &map),
+            Some(WriteType::Map),
+        );
+    }
+
+    #[test]
+    fn detect_write_type_n55_full() {
+        let ecu_type = EcuType::from_engine_family(EngineFamily::N55);
+        let map = ecu_type.memory_map();
+        let full_size = map.flash_size as usize;
+        assert_eq!(
+            detect_write_type(full_size, &map),
+            Some(WriteType::Full),
+        );
+    }
+
+    #[test]
+    fn detect_write_type_n55_unknown() {
+        let ecu_type = EcuType::from_engine_family(EngineFamily::N55);
+        let map = ecu_type.memory_map();
+        assert_eq!(detect_write_type(999, &map), None);
+    }
+
+    #[test]
+    fn detect_write_type_long_with_program_sector() {
+        use apex_common::MemorySector;
+
+        static SECTORS: &[MemorySector] = &[
+            MemorySector { name: "Bootloader", start: 0, size: 0x10000, protected: true },
+            MemorySector { name: "Calibration", start: 0x10000, size: 0x30000, protected: false },
+            MemorySector { name: "Program", start: 0x40000, size: 0x20000, protected: true },
+        ];
+        let map = EcuMemoryMap {
+            flash_start: 0,
+            flash_size: 0x60000,
+            block_size: 0x4000,
+            transfer_size: 0x200,
+            erase_required: true,
+            sectors: SECTORS,
+        };
+
+        let cal_size = 0x30000_usize;
+        let long_size = 0x30000 + 0x20000;
+        assert_eq!(detect_write_type(cal_size, &map), Some(WriteType::Map));
+        assert_eq!(detect_write_type(long_size, &map), Some(WriteType::Long));
+        assert_eq!(detect_write_type(0x60000, &map), Some(WriteType::Full));
+        assert_eq!(detect_write_type(0x45000, &map), None);
+    }
+
+    // -- battery_charger_recommended tests --------------------------------------
+
+    #[test]
+    fn charger_recommended_for_full_and_long() {
+        assert!(battery_charger_recommended(WriteType::Full));
+        assert!(battery_charger_recommended(WriteType::Long));
+    }
+
+    #[test]
+    fn charger_not_recommended_for_map_writes() {
+        assert!(!battery_charger_recommended(WriteType::Map));
+        assert!(!battery_charger_recommended(WriteType::StockMap));
+        assert!(!battery_charger_recommended(WriteType::StockEraseUnlock));
+        assert!(!battery_charger_recommended(WriteType::StockKeepUnlock));
+    }
+
+    // -- pre_flash_warnings tests -----------------------------------------------
+
+    #[test]
+    fn pre_flash_warnings_map_write() {
+        let w = pre_flash_warnings(WriteType::Map);
+        assert!(!w.charger_recommended);
+        assert_eq!(w.estimated_duration, "1-3 minutes");
+        assert!(!w.user_instructions.iter().any(|i| i.contains("charger")));
+    }
+
+    #[test]
+    fn pre_flash_warnings_full_write() {
+        let w = pre_flash_warnings(WriteType::Full);
+        assert!(w.charger_recommended);
+        assert_eq!(w.estimated_duration, "10-20 minutes");
+        assert!(w.user_instructions.iter().any(|i| i.contains("charger")));
+    }
+
+    #[test]
+    fn pre_flash_warnings_long_write() {
+        let w = pre_flash_warnings(WriteType::Long);
+        assert!(w.charger_recommended);
+        assert_eq!(w.estimated_duration, "5-10 minutes");
+        assert!(w.user_instructions.iter().any(|i| i.contains("charger")));
+    }
+
+    #[test]
+    fn pre_flash_warnings_stock_map() {
+        let w = pre_flash_warnings(WriteType::StockMap);
+        assert!(!w.charger_recommended);
+        assert_eq!(w.estimated_duration, "1-3 minutes");
+    }
+
+    #[test]
+    fn pre_flash_warnings_stock_erase_unlock() {
+        let w = pre_flash_warnings(WriteType::StockEraseUnlock);
+        assert!(!w.charger_recommended);
+        assert_eq!(w.estimated_duration, "5-15 minutes");
+    }
+
+    #[test]
+    fn pre_flash_warnings_stock_keep_unlock() {
+        let w = pre_flash_warnings(WriteType::StockKeepUnlock);
+        assert!(!w.charger_recommended);
+        assert_eq!(w.estimated_duration, "5-15 minutes");
+    }
+
+    #[test]
+    fn pre_flash_warnings_always_include_basics() {
+        for wt in [WriteType::Map, WriteType::Full, WriteType::Long] {
+            let w = pre_flash_warnings(wt);
+            assert!(w.user_instructions.iter().any(|i| i.contains("Ignition ON")));
+            assert!(w.user_instructions.iter().any(|i| i.contains("Headlights OFF")));
+            assert!(w.user_instructions.iter().any(|i| i.contains("Airplane Mode")));
         }
     }
 }

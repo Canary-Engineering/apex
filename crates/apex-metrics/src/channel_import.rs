@@ -95,6 +95,9 @@ mod tests {
                 min_value: -14.7,
                 max_value: 30.0,
                 decimal_places: 1,
+                category: crate::channel::ChannelCategory::Performance,
+                read_method: crate::channel::ChannelReadMethod::Did,
+                alert: None,
             }],
         })
         .unwrap()
@@ -152,6 +155,9 @@ mod tests {
             min_value: -40.0,
             max_value: 150.0,
             decimal_places: 0,
+            category: crate::channel::ChannelCategory::Temperature,
+            read_method: crate::channel::ChannelReadMethod::Did,
+            alert: None,
         };
         let json = serde_json::to_string(&vec![ch]).unwrap();
         let channels = import_user_channels(&json).unwrap();

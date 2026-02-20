@@ -5,6 +5,114 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.9.0] - 2026-02-19
+
+### Added
+
+- JNI bridge for 12 new FFI functions: `switchMap`, `detectWriteType`, `readLiveState`, `executeMenuAction`, `applyFlashOptions`, `menuEnter`, `menuNextPage`, `menuSelectUp`, `menuSelectDown`, `menuConfirm`, `menuCelPattern`, `menuRpmForSelection`.
+- Flash option metadata system (`apex-flash::option_meta`): `FlashOptionDescriptor` with `ControlType` enum (Toggle, Slider, RadioGroup, IntegerInput, PerGearArray, Compound), category grouping, transmission/engine filters, and `available_options()` / `options_by_category()` query functions.
+- Flash option validation (`validate_option()`, `validate_all_options()`) with `TuneContext` and `FlashOptionConflict` types.
+- MHD+/BM3 OBD unlock signature detection in `check_unlock_status()` (`bootloader.rs`).
+- `SingleBankMode::Config2N54` variant for N54 single-turbo conversions.
+- Injector resolver implementation in `PatchResolver` (toggle + default scalar write).
+- KWP2000 protocol types and session definitions (`apex-uds::kwp2000`).
+- Memory access UDS services: ReadMemoryByAddress (0x23), WriteMemoryByAddress (0x3D) (`apex-uds::memory`).
+- InputOutputControlByIdentifier (0x2F) for actuator overrides (`apex-uds::io_control`).
+- Vehicle database with supported BMW models/chassis/engines (`apex-common::vehicle_db`).
+- Antilag activation sequences per platform (`apex-common::antilag`).
+- MHD+ steering wheel menu state machine (`apex-common::menu`).
+- DTC history tracking with persistent storage (`apex-metrics::code_history`).
+
+## [0.8.0] - 2026-02-19
+
+### Added
+
+- Post-flash orchestration: coding save/restore, DTC clear, session management (`apex-flash::post_flash`).
+- Connection verification before flash (`verify_connection()`).
+- Battery voltage read via DID 0xDD5C (`UdsClient::read_battery_voltage()`).
+- Flash counter read via DID 0x2504 (`UdsClient::read_flash_counter()`).
+- OBD readiness monitor query via DID 0xF40B (`UdsClient::read_obd_readiness()`).
+- Factory SW version read (DID 0xF188) in `EcuIdStrings`.
+- `DmeInfo` aggregate struct for all diagnostic reads (`apex-metrics::dtc_service`).
+- Live adjustments executor (`apex-uds::live_adjust` module).
+- `LiveAdjustAddressMap` for configurable ECU RAM addresses.
+- App-triggered map switching via FFI (`apex_switch_map`).
+- `ChannelReadMethod` — support for RAM address channels alongside DID channels.
+- Gauge alert thresholds with min/max evaluation (`AlertThresholds`).
+- Auto-logging trigger on pedal threshold (`MonitorConfig::auto_start_pedal_threshold`).
+- Unit conversion system: PSI/BAR/kPa, °C/°F, km/h/mph (`apex-metrics::units`).
+- Peak hold tracking: min/max per channel per session (`MonitorConfig::peak_hold_ms`).
+- `.canarylog` binary export format.
+- Per-slot burble overrides (`SlotBurbleOverride`).
+- Per-slot power reduction (`PowerReductionPerSlot`).
+- HPFP type selection (XDI, Dorch, Nostrum).
+- Throttle sensitivity custom slider (`ThrottleLagMode::Custom`).
+- Completed burble resolver (duration, speed, RPM fields).
+- Completed FlexFuel resolver (max ethanol, blend maps).
+- Completed LaunchRpm resolver (all fields).
+- KnockCEL configuration table patching (4 threshold tables).
+- MultiMap composition (`compose_multimap()`) in `apex-flash::multimap_compose`.
+- Vehicle compatibility database with 14+ BMW vehicles (`apex-common::vehicle_db`).
+- Antilag activation reference per platform (`apex-common::antilag`).
+- DTC code history with persistent storage (`apex-metrics::code_history`).
+- Write type auto-detection (`detect_write_type()`) in `apex-flash`.
+- Pre-flash warnings with battery charger recommendation (`pre_flash_warnings()`).
+- KWP2000 protocol stub for N54 (`apex-uds::kwp2000`).
+- `OBDUnlockStatus` and `BootloaderOp` types in `apex-flash::bootloader`.
+- `check_unlock_status()` placeholder for bootloader unlock detection.
+
+### Fixed
+
+- `ApexSession` now stores the connected adapter (was being dropped immediately).
+- FFI functions can now execute real UDS operations via stored adapter.
+
+## [0.7.1] - 2026-02-19
+
+### Added
+
+- RAM address placeholder guard: `read_memory` and `write_memory` now reject address `0x00000000` to prevent accidental writes to the ECU interrupt vector table.
+- Response SID validation on `read_memory` (0x63) and `write_memory` (0x7D).
+- Data length validation on `build_write_memory_request` (rejects empty or >255 byte payloads).
+- `apply_mapswitch_base_force()` for updating an existing MapSwitchBase template.
+- `switch_map()` unified dispatch method on `UdsClient` — routes to RoutineControl or WriteMemoryByAddress based on the engine family's `MapSwitchMethod`.
+- `category` field on `ChannelDefinition` for gauge layout grouping.
+- 4 new menu FSM edge-case tests (confirm while inactive, single slot bounds, 2-slot bounds).
+
+### Fixed
+
+- **SAFETY**: FFI null-pointer guards added to all `apex_*` functions that dereference raw pointers.
+- **SAFETY**: Mutex poison recovery in `set_error` and `apex_get_last_error` — no longer panics.
+- Removed broken `ExhaustFlapSport` option (wrote boolean to temperature table).
+- Unified `ExhaustFlapMode` — removed duplicate enum from `apex-flash::options`, now uses `apex-common::menu::ExhaustFlapMode` everywhere (`Stock` renamed to `Oem`).
+- `MapSlot` documented as 1-based (matching actual usage across the codebase).
+- Off-by-one fix in `write_active_map_slot` — now converts 1-based slot to 0-based before writing.
+- `apex_menu_enter` reads `map_slot_count` from session's engine family instead of hardcoding 4.
+- `"TCU Declared Torque Limiter Delete"` renamed to `"TCU TQ Limit Override"` (real B58 Gen1 XDF name). Removed non-existent `"Disable TCU Launch Control"` lookup.
+- `resolve_knock_desensitize` `bytes_per` guard added (`.max(1)` prevents zero-size writes).
+- Documented 8 XDF table lookups not present in B58 Gen1 (may exist on other platforms).
+- Documented `AftermarketInjectors` as a known stub (no-op resolver).
+- Documented KnockCEL configuration tables as not yet implemented.
+- Documented `BoostPerGear`/`TorquePerGear` conflict on shared table.
+- Documented unused fields in `LaunchRpm`, `BurbleConfig`, `FlexFuelConfig`.
+- Documented `apex_connect_adapter` adapter-drop limitation.
+
+## [0.7.0] - 2026-02-19
+
+### Added
+
+- **`apex-common::menu`** module: MHD+ 3-page steering wheel menu system types and pure state machine (`MenuPage`, `MenuState`, `MenuEvent`, `CelBlinkPattern`, `ExhaustFlapMode`).
+- **`apex-uds::memory`** module: ReadMemoryByAddress (0x23) and WriteMemoryByAddress (0x3D) for runtime ECU RAM access.
+- **`apex-uds::io_control`** module: InputOutputControlByIdentifier (0x2F) for actuator overrides.
+- **`apex-flash::mapswitch_base`** module: MapSwitchBase template overlay system for the MHD+ calibration extension region.
+- MHD+ monitoring channels: `current_map`, `exhaust_flap_mode`, `ethanol_content`.
+- 7 FFI exports for menu system orchestration (`apex_menu_enter`, `apex_menu_next_page`, `apex_menu_select_up`, `apex_menu_select_down`, `apex_menu_confirm`, `apex_menu_cel_pattern`, `apex_menu_rpm_for_selection`).
+
+### Fixed
+
+- **`WheelControlConfig`** table name mismatches: renamed lookups to match real B58 Gen1 XDF tables ("Inhibit Mapswitch Controls", "Inhibit Steering Wheel Cruise Controls", "Inhibit BC Button Controls").
+- Fixed inverted boolean semantics in `resolve_wheel_control()` — "allow" fields now correctly write 0x00 (allow) instead of 0x01 (inhibit).
+- Removed non-existent `allow_wheel` field from `WheelControlConfig`.
+
 ## [0.6.0] - 2026-02-19
 
 ### Added

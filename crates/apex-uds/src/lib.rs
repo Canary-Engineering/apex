@@ -21,13 +21,20 @@
 //! | 0x3E | TesterPresent | [`session`] |
 //! | 0x14 | ClearDiagnosticInformation | [`dtc`] |
 //! | 0x19 | ReadDTCInformation | [`dtc`] |
+//! | 0x23 | ReadMemoryByAddress | [`memory`] |
+//! | 0x2F | InputOutputControlByIdentifier | [`io_control`] |
 //! | 0x31 | RoutineControl | [`routine`] |
+//! | 0x3D | WriteMemoryByAddress | [`memory`] |
 
 pub mod coding;
 pub mod data;
 pub mod dtc;
 pub mod identify;
+pub mod io_control;
 pub mod keys;
+pub mod kwp2000;
+pub mod live_adjust;
+pub mod memory;
 pub mod routine;
 pub mod security_access;
 pub mod session;
@@ -495,18 +502,212 @@ impl<T: Transport> UdsClient<T> {
         self.transport.send(&Bytes::copy_from_slice(&req)).await
     }
 
-    /// Start a runtime map switch via UDS RoutineControl (0x31).
+    /// Switch the active map slot via UDS RoutineControl (0x31).
     ///
-    /// Sends StartRoutine with the map switch routine ID and the target
-    /// map slot index as the parameter byte.
-    ///
-    /// The routine ID is currently a placeholder ([`routine::ROUTINE_ID_SET_ACTIVE_MAP`]);
-    /// real values are ROM-specific.
+    /// **Alternative approach** — see also [`write_active_map_slot`] which uses
+    /// WriteMemoryByAddress (0x3D). The correct method depends on the ECU's
+    /// `MapSwitchMethod` (from [`apex_common::multimap_capability`]). Callers
+    /// should use [`switch_map`] which dispatches automatically.
     pub async fn switch_active_map(&self, slot: u8) -> Result<(), CanaryError> {
         self.start_routine(routine::ROUTINE_ID_SET_ACTIVE_MAP, &[slot])
             .await?;
         Ok(())
     }
+
+    // ── Memory access (0x23 / 0x3D) ─────────────────────────────────────
+
+    /// Read bytes from an ECU RAM address via ReadMemoryByAddress (0x23).
+    ///
+    /// Returns the raw bytes read from the specified address. The ECU must
+    /// be in an extended or programming session with appropriate security
+    /// access for this to succeed.
+    ///
+    /// # Arguments
+    ///
+    /// * `address` — 4-byte RAM address to read from.
+    /// * `size` — number of bytes to read (1–255).
+    pub async fn read_memory(&self, address: u32, size: u8) -> Result<Bytes, CanaryError> {
+        if memory::is_placeholder_address(address) {
+            return Err(CanaryError::Internal(
+                "refusing to read from placeholder address 0x00000000 — real RAM address not yet discovered via RE".into(),
+            ));
+        }
+        let req = memory::build_read_memory_request(address, size);
+        let resp = self.send_request(&req).await?;
+        if resp.len() < 2 {
+            return Err(CanaryError::Internal(
+                "ReadMemoryByAddress response too short".into(),
+            ));
+        }
+        if resp[0] != 0x63 {
+            return Err(CanaryError::Internal(format!(
+                "unexpected ReadMemoryByAddress response SID: expected 0x63, got 0x{:02X}",
+                resp[0]
+            )));
+        }
+        Ok(resp.slice(1..))
+    }
+
+    /// Write bytes to an ECU RAM address via WriteMemoryByAddress (0x3D).
+    ///
+    /// The ECU must be in an extended or programming session with appropriate
+    /// security access for this to succeed. **Use with extreme caution** —
+    /// writing to incorrect addresses can brick the ECU.
+    ///
+    /// # Arguments
+    ///
+    /// * `address` — 4-byte RAM address to write to.
+    /// * `data` — bytes to write (1–255 bytes).
+    pub async fn write_memory(&self, address: u32, data: &[u8]) -> Result<(), CanaryError> {
+        if memory::is_placeholder_address(address) {
+            return Err(CanaryError::Internal(
+                "refusing to write to placeholder address 0x00000000 — real RAM address not yet discovered via RE".into(),
+            ));
+        }
+        let req = memory::build_write_memory_request(address, data)
+            .map_err(|e| CanaryError::Internal(e.into()))?;
+        let resp = self.send_request(&req).await?;
+        if !resp.is_empty() && resp[0] != 0x7D {
+            return Err(CanaryError::Internal(format!(
+                "unexpected WriteMemoryByAddress response SID: expected 0x7D, got 0x{:02X}",
+                resp[0]
+            )));
+        }
+        Ok(())
+    }
+
+    /// Switch the active map slot via WriteMemoryByAddress (0x3D).
+    ///
+    /// Writes a 0-based slot index to [`memory::RAM_ACTIVE_MAP_SLOT`].
+    /// The `slot` parameter is 1-based (matching [`MapSlot`] convention);
+    /// it is converted to 0-based before writing.
+    ///
+    /// **Alternative approach** — see also [`switch_active_map`] which uses
+    /// RoutineControl (0x31). Callers should use [`switch_map`] which
+    /// dispatches automatically.
+    ///
+    /// **Placeholder** — the RAM address is `0x00000000` and must be replaced
+    /// with the real ROM-specific address from reverse engineering.
+    pub async fn write_active_map_slot(&self, slot: u8) -> Result<(), CanaryError> {
+        self.write_memory(memory::RAM_ACTIVE_MAP_SLOT, &[slot.saturating_sub(1)]).await
+    }
+
+    /// Switch the active map via the appropriate UDS mechanism.
+    ///
+    /// Dispatches to either RoutineControl (0x31) or WriteMemoryByAddress (0x3D)
+    /// based on the engine family's [`MapSwitchMethod`].
+    ///
+    /// `slot` is 1-based (Map 1, Map 2, etc.).
+    pub async fn switch_map(
+        &self,
+        slot: u8,
+        engine_family: apex_common::EngineFamily,
+    ) -> Result<(), CanaryError> {
+        let cap = apex_common::multimap_capability(engine_family);
+        match cap.switch_method {
+            apex_common::MapSwitchMethod::UdsRoutine => {
+                self.switch_active_map(slot).await
+            }
+            apex_common::MapSwitchMethod::CalibrationOffset => {
+                self.write_active_map_slot(slot).await
+            }
+            apex_common::MapSwitchMethod::Unknown => {
+                Err(CanaryError::Internal(format!(
+                    "map switch method not determined for engine family {engine_family}"
+                )))
+            }
+        }
+    }
+
+    /// Read the current active map slot via ReadMemoryByAddress (0x23).
+    ///
+    /// **Placeholder** — the RAM address is `0x00000000` and must be replaced
+    /// with the real ROM-specific address from reverse engineering.
+    pub async fn read_active_map_slot(&self) -> Result<u8, CanaryError> {
+        let data = self.read_memory(memory::RAM_ACTIVE_MAP_SLOT, 1).await?;
+        Ok(data.first().copied().unwrap_or(0))
+    }
+
+    /// Set exhaust flap override mode via WriteMemoryByAddress (0x3D).
+    ///
+    /// **Placeholder** — the RAM address is `0x00000000` and must be replaced
+    /// with the real ROM-specific address from reverse engineering.
+    pub async fn write_exhaust_flap_mode(&self, mode: apex_common::ExhaustFlapMode) -> Result<(), CanaryError> {
+        let byte = apex_common::exhaust_flap_to_selection(mode);
+        self.write_memory(memory::RAM_EXHAUST_FLAP_MODE, &[byte]).await
+    }
+
+    /// Read current ethanol content from ECU RAM.
+    ///
+    /// **Placeholder** — the RAM address is `0x00000000` and must be replaced
+    /// with the real ROM-specific address from reverse engineering.
+    pub async fn read_ethanol_content(&self) -> Result<u8, CanaryError> {
+        let data = self.read_memory(memory::RAM_ETHANOL_CONTENT, 1).await?;
+        Ok(data.first().copied().unwrap_or(0))
+    }
+
+    // ── Diagnostic reads ──────────────────────────────────────────────────
+
+    /// Read battery voltage from the ECU.
+    ///
+    /// Reads BMW DID 0xDD5C. The response is 2 bytes big-endian;
+    /// the raw value is multiplied by 0.1 to produce volts (e.g. 124 → 12.4 V).
+    pub async fn read_battery_voltage(&self) -> Result<f32, CanaryError> {
+        let payload = self.read_data_by_identifier(data::DID_BATTERY_VOLTAGE).await?;
+        if payload.len() < 2 {
+            return Err(CanaryError::Internal(
+                "battery voltage response too short (need 2 bytes)".into(),
+            ));
+        }
+        let raw = u16::from_be_bytes([payload[0], payload[1]]);
+        Ok(raw as f32 * 0.1)
+    }
+
+    /// Read the ECU's flash/programming counter.
+    ///
+    /// Reads BMW DID 0x2504. Returns the number of times the ECU has
+    /// been reprogrammed (2 bytes big-endian).
+    pub async fn read_flash_counter(&self) -> Result<u16, CanaryError> {
+        let payload = self.read_data_by_identifier(data::DID_PROGRAMMING_COUNTER).await?;
+        if payload.len() < 2 {
+            return Err(CanaryError::Internal(
+                "programming counter response too short (need 2 bytes)".into(),
+            ));
+        }
+        Ok(u16::from_be_bytes([payload[0], payload[1]]))
+    }
+
+    /// Read OBD-II readiness monitor status.
+    ///
+    /// Reads BMW DID 0xF40B and returns the raw readiness bytes for the
+    /// application layer to decode into individual monitor statuses.
+    pub async fn read_obd_readiness(&self) -> Result<Bytes, CanaryError> {
+        self.read_data_by_identifier(data::DID_OBD_READINESS).await
+    }
+
+    // ── IO Control (0x2F) ─────────────────────────────────────────────────
+
+    /// Send an InputOutputControlByIdentifier (0x2F) request.
+    ///
+    /// Generic low-level method. Prefer the typed wrappers when available.
+    pub async fn io_control(
+        &self,
+        did: u16,
+        control_option: u8,
+        data: &[u8],
+    ) -> Result<Bytes, CanaryError> {
+        let req = io_control::build_io_control_request(did, control_option, data);
+        self.send_request(&req).await
+    }
+
+    /// Return control of an actuator back to the ECU (undo IO override).
+    pub async fn io_return_control(&self, did: u16) -> Result<(), CanaryError> {
+        let req = io_control::build_return_control_request(did);
+        self.send_request(&req).await?;
+        Ok(())
+    }
+
+    // ── Coding ────────────────────────────────────────────────────────────
 
     /// Read ECU coding data.
     ///
@@ -572,6 +773,11 @@ impl<T: Transport> UdsClient<T> {
     /// Get a mutable reference to the underlying transport.
     pub fn transport_mut(&mut self) -> &mut T {
         &mut self.transport
+    }
+
+    /// Consume the client and return the underlying transport.
+    pub fn into_transport(self) -> T {
+        self.transport
     }
 }
 
@@ -1017,6 +1223,72 @@ mod tests {
         let status = client.write_coding(&[]).await.unwrap();
         assert_eq!(status, coding::CodingStatus::NoData);
         assert_eq!(mock.request_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn read_battery_voltage_decodes_correctly() {
+        let mock = MockTransport::new();
+        // 0x62 0xDD 0x5C + 2-byte payload: 0x007C = 124 → 12.4 V
+        mock.push_ok(&[0x62, 0xDD, 0x5C, 0x00, 0x7C]);
+        let client = UdsClient::new(mock);
+        let voltage = client.read_battery_voltage().await.unwrap();
+        assert!((voltage - 12.4).abs() < 0.01);
+    }
+
+    #[tokio::test]
+    async fn read_battery_voltage_high_value() {
+        let mock = MockTransport::new();
+        // 0x008D = 141 → 14.1 V (charging voltage)
+        mock.push_ok(&[0x62, 0xDD, 0x5C, 0x00, 0x8D]);
+        let client = UdsClient::new(mock);
+        let voltage = client.read_battery_voltage().await.unwrap();
+        assert!((voltage - 14.1).abs() < 0.01);
+    }
+
+    #[tokio::test]
+    async fn read_battery_voltage_response_too_short() {
+        let mock = MockTransport::new();
+        mock.push_ok(&[0x62, 0xDD, 0x5C, 0x00]); // only 1 data byte
+        let client = UdsClient::new(mock);
+        let err = client.read_battery_voltage().await.unwrap_err();
+        assert!(matches!(err, CanaryError::Internal(_)));
+    }
+
+    #[tokio::test]
+    async fn read_flash_counter_decodes_correctly() {
+        let mock = MockTransport::new();
+        // 0x62 0x25 0x04 + 2-byte payload: 0x000A = 10 flashes
+        mock.push_ok(&[0x62, 0x25, 0x04, 0x00, 0x0A]);
+        let client = UdsClient::new(mock);
+        let count = client.read_flash_counter().await.unwrap();
+        assert_eq!(count, 10);
+    }
+
+    #[tokio::test]
+    async fn read_flash_counter_zero() {
+        let mock = MockTransport::new();
+        mock.push_ok(&[0x62, 0x25, 0x04, 0x00, 0x00]);
+        let client = UdsClient::new(mock);
+        let count = client.read_flash_counter().await.unwrap();
+        assert_eq!(count, 0);
+    }
+
+    #[tokio::test]
+    async fn read_flash_counter_response_too_short() {
+        let mock = MockTransport::new();
+        mock.push_ok(&[0x62, 0x25, 0x04, 0x01]); // only 1 data byte
+        let client = UdsClient::new(mock);
+        let err = client.read_flash_counter().await.unwrap_err();
+        assert!(matches!(err, CanaryError::Internal(_)));
+    }
+
+    #[tokio::test]
+    async fn read_obd_readiness_returns_raw_bytes() {
+        let mock = MockTransport::new();
+        mock.push_ok(&[0x62, 0xF4, 0x0B, 0x41, 0x01, 0xFF, 0x00]);
+        let client = UdsClient::new(mock);
+        let data = client.read_obd_readiness().await.unwrap();
+        assert_eq!(data.as_ref(), &[0x41, 0x01, 0xFF, 0x00]);
     }
 
     #[test]

@@ -29,6 +29,83 @@ use apex_common::{
 use apex_transport::Transport;
 use serde::{Deserialize, Serialize};
 
+/// OBD unlock status for first-time flash.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum OBDUnlockStatus {
+    /// ECU has never been unlocked — requires first-time unlock procedure.
+    Virgin,
+    /// ECU was previously unlocked and is ready for OBD flash.
+    Unlocked,
+    /// ECU was unlocked but the unlock patch was corrupted.
+    NeedsRecovery,
+    /// Unknown state — could not determine.
+    Unknown,
+}
+
+/// Bootloader operation type.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BootloaderOp {
+    /// Read the bootloader sector (non-destructive).
+    Read,
+    /// Write the bootloader sector (DANGEROUS — bench only).
+    Write,
+    /// Verify bootloader CRC integrity.
+    Verify,
+}
+
+/// Known MHD+ unlock patch signature bytes.
+///
+/// From RE: CheckUnlock_detectedMHDplus — "with MHD+ v {0} detected."
+/// The patch writes a recognizable marker at a fixed offset within the
+/// bootloader sector to indicate the ECU has been OBD-unlocked.
+const MHD_PLUS_UNLOCK_MARKER: &[u8] = b"MHD+";
+
+/// Offset within the bootloader sector where the unlock marker is written.
+/// This is platform-specific; the value here is for MG1CS003 (B58 Gen1).
+const UNLOCK_MARKER_OFFSET: usize = 0x1F0;
+
+/// Known BM3 unlock signature prefix (from RE: "bootmod3 OBD Agent").
+const BM3_UNLOCK_MARKER: &[u8] = b"BM3\x00";
+
+/// Check if the ECU's OBD unlock status allows flash.
+///
+/// Inspects the bootloader data for known unlock patch signatures from
+/// MHD and bootmod3 reverse engineering.
+///
+/// Detection order:
+/// 1. MHD+ unlock marker at known offset
+/// 2. BM3 unlock marker at known offset
+/// 3. Corrupted (all 0xFF) bootloader — needs recovery
+/// 4. Virgin (all zeros at marker region) — never unlocked
+/// 5. Unknown — unrecognized pattern
+pub fn check_unlock_status(bootloader_data: &[u8]) -> OBDUnlockStatus {
+    if bootloader_data.len() < UNLOCK_MARKER_OFFSET + 8 {
+        return OBDUnlockStatus::Unknown;
+    }
+
+    let marker_region = &bootloader_data[UNLOCK_MARKER_OFFSET..UNLOCK_MARKER_OFFSET + 8];
+
+    if marker_region.starts_with(MHD_PLUS_UNLOCK_MARKER) {
+        return OBDUnlockStatus::Unlocked;
+    }
+
+    if marker_region.starts_with(BM3_UNLOCK_MARKER) {
+        return OBDUnlockStatus::Unlocked;
+    }
+
+    // Corrupted bootloader: marker region is all 0xFF (erased flash).
+    if marker_region.iter().all(|&b| b == 0xFF) {
+        return OBDUnlockStatus::NeedsRecovery;
+    }
+
+    // Virgin ECU: marker region is all zeros (never written).
+    if marker_region.iter().all(|&b| b == 0x00) {
+        return OBDUnlockStatus::Virgin;
+    }
+
+    OBDUnlockStatus::Unknown
+}
+
 /// Current phase of a bootloader operation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum BootloaderPhase {
@@ -307,5 +384,66 @@ mod tests {
             let decoded: BootloaderPhase = serde_json::from_str(&json).expect("deserialize");
             assert_eq!(&decoded, p);
         }
+    }
+
+    #[test]
+    fn obd_unlock_status_serde() {
+        let statuses = [
+            OBDUnlockStatus::Virgin,
+            OBDUnlockStatus::Unlocked,
+            OBDUnlockStatus::NeedsRecovery,
+            OBDUnlockStatus::Unknown,
+        ];
+        for s in &statuses {
+            let json = serde_json::to_string(s).expect("serialize");
+            let decoded: OBDUnlockStatus = serde_json::from_str(&json).expect("deserialize");
+            assert_eq!(&decoded, s);
+        }
+    }
+
+    #[test]
+    fn check_unlock_status_returns_unknown_for_empty() {
+        assert_eq!(check_unlock_status(&[]), OBDUnlockStatus::Unknown);
+    }
+
+    #[test]
+    fn check_unlock_status_detects_mhd_plus() {
+        let mut data = vec![0x00u8; 0x200];
+        data[UNLOCK_MARKER_OFFSET..UNLOCK_MARKER_OFFSET + 4].copy_from_slice(b"MHD+");
+        assert_eq!(check_unlock_status(&data), OBDUnlockStatus::Unlocked);
+    }
+
+    #[test]
+    fn check_unlock_status_detects_bm3() {
+        let mut data = vec![0x00u8; 0x200];
+        data[UNLOCK_MARKER_OFFSET..UNLOCK_MARKER_OFFSET + 4].copy_from_slice(b"BM3\x00");
+        assert_eq!(check_unlock_status(&data), OBDUnlockStatus::Unlocked);
+    }
+
+    #[test]
+    fn check_unlock_status_detects_erased_flash() {
+        let mut data = vec![0x00u8; 0x200];
+        data[UNLOCK_MARKER_OFFSET..UNLOCK_MARKER_OFFSET + 8].fill(0xFF);
+        assert_eq!(check_unlock_status(&data), OBDUnlockStatus::NeedsRecovery);
+    }
+
+    #[test]
+    fn check_unlock_status_detects_virgin() {
+        let data = vec![0x00u8; 0x200];
+        assert_eq!(check_unlock_status(&data), OBDUnlockStatus::Virgin);
+    }
+
+    #[test]
+    fn check_unlock_status_returns_unknown_for_unrecognized() {
+        let mut data = vec![0x00u8; 0x200];
+        data[UNLOCK_MARKER_OFFSET..UNLOCK_MARKER_OFFSET + 4].copy_from_slice(b"XYZW");
+        assert_eq!(check_unlock_status(&data), OBDUnlockStatus::Unknown);
+    }
+
+    #[test]
+    fn bootloader_op_equality() {
+        assert_eq!(BootloaderOp::Read, BootloaderOp::Read);
+        assert_ne!(BootloaderOp::Read, BootloaderOp::Write);
+        assert_ne!(BootloaderOp::Write, BootloaderOp::Verify);
     }
 }

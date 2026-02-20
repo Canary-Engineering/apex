@@ -13,11 +13,14 @@ use jni::sys::{jbyteArray, jint, jlong, jstring};
 use jni::JNIEnv;
 
 use crate::{
-    apex_compress_nrv2b, apex_connect_adapter, apex_create_session, apex_disconnect_adapter,
+    apex_apply_flash_options, apex_compress_nrv2b, apex_connect_adapter, apex_create_session,
+    apex_detect_write_type, apex_disconnect_adapter, apex_execute_menu_action,
     apex_free_compressed, apex_free_session, apex_free_string, apex_get_ecu_info,
     apex_get_flash_options, apex_get_last_error, apex_health_check, apex_is_connected,
-    apex_load_xdf, apex_lookup_rom, apex_rom_count, apex_set_engine_family, apex_version,
-    ApexSession,
+    apex_load_xdf, apex_lookup_rom, apex_menu_cel_pattern, apex_menu_confirm, apex_menu_enter,
+    apex_menu_next_page, apex_menu_rpm_for_selection, apex_menu_select_down,
+    apex_menu_select_up, apex_read_live_state, apex_rom_count, apex_set_engine_family,
+    apex_switch_map, apex_version, ApexSession,
 };
 
 fn ptr_to_jstring(env: &mut JNIEnv, ptr: *mut std::os::raw::c_char) -> jstring {
@@ -197,4 +200,158 @@ pub extern "system" fn Java_expo_modules_apexcore_ApexCoreBridge_nativeRomCount(
     _class: JClass,
 ) -> jint {
     apex_rom_count() as jint
+}
+
+#[no_mangle]
+pub unsafe extern "system" fn Java_expo_modules_apexcore_ApexCoreBridge_nativeSwitchMap(
+    _env: JNIEnv,
+    _class: JClass,
+    session: jlong,
+    slot: jint,
+) -> jint {
+    apex_switch_map(session as *mut ApexSession, slot as u8) as jint
+}
+
+#[no_mangle]
+pub unsafe extern "system" fn Java_expo_modules_apexcore_ApexCoreBridge_nativeDetectWriteType(
+    mut env: JNIEnv,
+    _class: JClass,
+    session: jlong,
+    tune_data: JByteArray,
+) -> jstring {
+    let input = env.convert_byte_array(&tune_data).unwrap_or_default();
+    let ptr = apex_detect_write_type(session as *mut ApexSession, input.as_ptr(), input.len());
+    ptr_to_jstring(&mut env, ptr)
+}
+
+#[no_mangle]
+pub unsafe extern "system" fn Java_expo_modules_apexcore_ApexCoreBridge_nativeReadLiveState(
+    mut env: JNIEnv,
+    _class: JClass,
+    session: jlong,
+) -> jstring {
+    let ptr = apex_read_live_state(session as *mut ApexSession);
+    ptr_to_jstring(&mut env, ptr)
+}
+
+#[no_mangle]
+pub unsafe extern "system" fn Java_expo_modules_apexcore_ApexCoreBridge_nativeExecuteMenuAction(
+    mut env: JNIEnv,
+    _class: JClass,
+    session: jlong,
+    old_state: JString,
+    new_state: JString,
+) -> jstring {
+    let old_str: String = env.get_string(&old_state).map(|s| s.into()).unwrap_or_default();
+    let new_str: String = env.get_string(&new_state).map(|s| s.into()).unwrap_or_default();
+    let c_old = std::ffi::CString::new(old_str).unwrap_or_default();
+    let c_new = std::ffi::CString::new(new_str).unwrap_or_default();
+    let ptr = apex_execute_menu_action(
+        session as *mut ApexSession,
+        c_old.as_ptr(),
+        c_new.as_ptr(),
+    );
+    ptr_to_jstring(&mut env, ptr)
+}
+
+#[no_mangle]
+pub unsafe extern "system" fn Java_expo_modules_apexcore_ApexCoreBridge_nativeApplyFlashOptions(
+    mut env: JNIEnv,
+    _class: JClass,
+    session: jlong,
+    cal_data: JByteArray,
+    options_json: JString,
+) -> jint {
+    let mut cal = env.convert_byte_array(&cal_data).unwrap_or_default();
+    let opts_str: String = env
+        .get_string(&options_json)
+        .map(|s| s.into())
+        .unwrap_or_default();
+    let c_opts = std::ffi::CString::new(opts_str).unwrap_or_default();
+    apex_apply_flash_options(
+        session as *mut ApexSession,
+        cal.as_mut_ptr(),
+        cal.len(),
+        c_opts.as_ptr(),
+    ) as jint
+}
+
+#[no_mangle]
+pub unsafe extern "system" fn Java_expo_modules_apexcore_ApexCoreBridge_nativeMenuEnter(
+    mut env: JNIEnv,
+    _class: JClass,
+    session: jlong,
+) -> jstring {
+    let ptr = apex_menu_enter(session as *mut ApexSession);
+    ptr_to_jstring(&mut env, ptr)
+}
+
+#[no_mangle]
+pub unsafe extern "system" fn Java_expo_modules_apexcore_ApexCoreBridge_nativeMenuNextPage(
+    mut env: JNIEnv,
+    _class: JClass,
+    state_json: JString,
+) -> jstring {
+    let state_str: String = env.get_string(&state_json).map(|s| s.into()).unwrap_or_default();
+    let c_state = std::ffi::CString::new(state_str).unwrap_or_default();
+    let ptr = apex_menu_next_page(c_state.as_ptr());
+    ptr_to_jstring(&mut env, ptr)
+}
+
+#[no_mangle]
+pub unsafe extern "system" fn Java_expo_modules_apexcore_ApexCoreBridge_nativeMenuSelectUp(
+    mut env: JNIEnv,
+    _class: JClass,
+    state_json: JString,
+) -> jstring {
+    let state_str: String = env.get_string(&state_json).map(|s| s.into()).unwrap_or_default();
+    let c_state = std::ffi::CString::new(state_str).unwrap_or_default();
+    let ptr = apex_menu_select_up(c_state.as_ptr());
+    ptr_to_jstring(&mut env, ptr)
+}
+
+#[no_mangle]
+pub unsafe extern "system" fn Java_expo_modules_apexcore_ApexCoreBridge_nativeMenuSelectDown(
+    mut env: JNIEnv,
+    _class: JClass,
+    state_json: JString,
+) -> jstring {
+    let state_str: String = env.get_string(&state_json).map(|s| s.into()).unwrap_or_default();
+    let c_state = std::ffi::CString::new(state_str).unwrap_or_default();
+    let ptr = apex_menu_select_down(c_state.as_ptr());
+    ptr_to_jstring(&mut env, ptr)
+}
+
+#[no_mangle]
+pub unsafe extern "system" fn Java_expo_modules_apexcore_ApexCoreBridge_nativeMenuConfirm(
+    mut env: JNIEnv,
+    _class: JClass,
+    state_json: JString,
+) -> jstring {
+    let state_str: String = env.get_string(&state_json).map(|s| s.into()).unwrap_or_default();
+    let c_state = std::ffi::CString::new(state_str).unwrap_or_default();
+    let ptr = apex_menu_confirm(c_state.as_ptr());
+    ptr_to_jstring(&mut env, ptr)
+}
+
+#[no_mangle]
+pub unsafe extern "system" fn Java_expo_modules_apexcore_ApexCoreBridge_nativeMenuCelPattern(
+    mut env: JNIEnv,
+    _class: JClass,
+    page_json: JString,
+) -> jstring {
+    let page_str: String = env.get_string(&page_json).map(|s| s.into()).unwrap_or_default();
+    let c_page = std::ffi::CString::new(page_str).unwrap_or_default();
+    let ptr = apex_menu_cel_pattern(c_page.as_ptr());
+    ptr_to_jstring(&mut env, ptr)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_expo_modules_apexcore_ApexCoreBridge_nativeMenuRpmForSelection(
+    _env: JNIEnv,
+    _class: JClass,
+    page: jint,
+    selection: jint,
+) -> jint {
+    apex_menu_rpm_for_selection(page as u8, selection as u8) as jint
 }

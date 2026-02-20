@@ -6,6 +6,7 @@
 use apex_common::CanaryError;
 use apex_transport::Transport;
 use apex_uds::dtc::{self, Dtc};
+use serde::{Deserialize, Serialize};
 
 /// Group-of-DTC value meaning "all DTCs" for clear (0x14).
 const CLEAR_ALL_DTCS_GROUP: u32 = 0xFFFFFF;
@@ -73,6 +74,92 @@ pub async fn reset_adaptations<T: Transport>(
     }
 
     Ok(apex_common::AdaptationResetResult { reset, failed })
+}
+
+/// A single DTC entry for serialization in [`DmeInfo`].
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DtcEntry {
+    /// 3-byte DTC number (e.g. 0x012345).
+    pub code: u32,
+    /// DTC status byte.
+    pub status: u8,
+    /// Whether the DTC is currently confirmed/active.
+    pub confirmed: bool,
+}
+
+impl From<Dtc> for DtcEntry {
+    fn from(dtc: Dtc) -> Self {
+        Self {
+            code: dtc.code,
+            status: dtc.status,
+            confirmed: dtc.is_confirmed(),
+        }
+    }
+}
+
+/// Comprehensive DME information matching MHD's "Read DME Codes" screen.
+///
+/// Aggregates VIN, SW versions, hardware ID, battery voltage, flash counter,
+/// OBD readiness, and active DTCs into a single struct for display or export.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DmeInfo {
+    /// Vehicle Identification Number (17 chars).
+    pub vin: String,
+    /// Currently running software version.
+    pub sw_version: String,
+    /// Factory/delivery OEM software version.
+    pub factory_sw_version: String,
+    /// ECU hardware part number.
+    pub hw_part_number: String,
+    /// Battery voltage in volts.
+    pub battery_voltage: f32,
+    /// Number of times the ECU has been flashed.
+    pub flash_counter: u16,
+    /// Raw OBD-II readiness monitor bytes.
+    pub obd_readiness: Vec<u8>,
+    /// Number of stored DTCs.
+    pub dtc_count: u16,
+    /// Individual DTC entries.
+    pub dtcs: Vec<DtcEntry>,
+}
+
+/// Read all diagnostic info from the ECU in one call.
+///
+/// Combines ECU identification, battery voltage, flash counter, OBD readiness,
+/// and DTC reads into a single [`DmeInfo`] result — the data needed for
+/// MHD-style "Read DME Codes" screens.
+///
+/// Fields that the ECU does not support are returned as empty/zero defaults
+/// rather than failing the entire read.
+pub async fn read_dme_info<T: Transport>(
+    uds: &apex_uds::UdsClient<T>,
+) -> Result<DmeInfo, CanaryError> {
+    let ids = apex_uds::identify::read_ecu_id_strings(uds).await?;
+    let dtcs = read_all_dtcs(uds).await.unwrap_or_default();
+
+    let battery_voltage = uds.read_battery_voltage().await.unwrap_or(0.0);
+    let flash_counter = uds.read_flash_counter().await.unwrap_or(0);
+    let obd_readiness = uds
+        .read_obd_readiness()
+        .await
+        .map(|b| b.to_vec())
+        .unwrap_or_default();
+
+    let dtc_entries: Vec<DtcEntry> = dtcs.into_iter().map(DtcEntry::from).collect();
+    let dtc_count = dtc_entries.len() as u16;
+    let hw_part_number = ids.suggested_hw_part_number().unwrap_or_default().to_owned();
+
+    Ok(DmeInfo {
+        vin: ids.vin.unwrap_or_default(),
+        sw_version: ids.sw_version.unwrap_or_default(),
+        factory_sw_version: ids.factory_sw_version.unwrap_or_default(),
+        hw_part_number,
+        battery_voltage,
+        flash_counter,
+        obd_readiness,
+        dtc_count,
+        dtcs: dtc_entries,
+    })
 }
 
 /// Map an adaptation type to its UDS DID.
@@ -169,5 +256,92 @@ mod tests {
         let result = reset_adaptations(&uds, &config).await.unwrap();
         assert_eq!(result.reset.len(), 6);
         assert_eq!(result.failed.len(), 6);
+    }
+
+    #[tokio::test]
+    async fn read_dme_info_aggregates_all_fields() {
+        let mock = MockTransport::new();
+
+        // --- ECU ID reads (8 DIDs) ---
+        // VIN
+        mock.push_ok(b"\x62\xF1\x90WBA12345678901234");
+        // SW version
+        mock.push_ok(b"\x62\xF1\x89TUNE_V2");
+        // HW version
+        mock.push_ok(b"\x62\xF1\x918631711");
+        // Spare part number
+        mock.push_ok(b"\x62\xF1\x87861335302");
+        // ECU SW number
+        mock.push_ok(b"\x62\xF1\x888611_123");
+        // Boot SW ID
+        mock.push_ok(b"\x62\xF1\x80BOOT01");
+        // Supplier ID
+        mock.push_ok(b"\x62\xF1\x8A\x01\x02");
+        // Factory SW version (DID 0xF188)
+        mock.push_ok(b"\x62\xF1\x88OEM_V1");
+
+        // --- DTC read (no faults) ---
+        mock.push_ok(&[0x59, 0x02, 0xFF]);
+
+        // --- Battery voltage: 0x007C = 124 → 12.4 V ---
+        mock.push_ok(&[0x62, 0xDD, 0x5C, 0x00, 0x7C]);
+
+        // --- Flash counter: 0x0003 = 3 ---
+        mock.push_ok(&[0x62, 0x25, 0x04, 0x00, 0x03]);
+
+        // --- OBD readiness ---
+        mock.push_ok(&[0x62, 0xF4, 0x0B, 0xFF, 0x00]);
+
+        let uds = UdsClient::new(mock);
+        let info = read_dme_info(&uds).await.unwrap();
+
+        assert_eq!(info.vin, "WBA12345678901234");
+        assert_eq!(info.sw_version, "TUNE_V2");
+        assert_eq!(info.factory_sw_version, "OEM_V1");
+        assert_eq!(info.hw_part_number, "861335302");
+        assert!((info.battery_voltage - 12.4).abs() < 0.01);
+        assert_eq!(info.flash_counter, 3);
+        assert_eq!(info.obd_readiness, vec![0xFF, 0x00]);
+        assert_eq!(info.dtc_count, 0);
+        assert!(info.dtcs.is_empty());
+    }
+
+    #[test]
+    fn dme_info_serde_roundtrip() {
+        let info = DmeInfo {
+            vin: "WBA12345678901234".to_string(),
+            sw_version: "V2.0".to_string(),
+            factory_sw_version: "V1.0".to_string(),
+            hw_part_number: "8631711".to_string(),
+            battery_voltage: 12.4,
+            flash_counter: 5,
+            obd_readiness: vec![0xFF, 0x00],
+            dtc_count: 1,
+            dtcs: vec![DtcEntry {
+                code: 0x012345,
+                status: 0x0C,
+                confirmed: true,
+            }],
+        };
+        let json = serde_json::to_string(&info).unwrap();
+        let decoded: DmeInfo = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded.vin, info.vin);
+        assert_eq!(decoded.flash_counter, info.flash_counter);
+        assert_eq!(decoded.dtc_count, info.dtc_count);
+        assert_eq!(decoded.dtcs.len(), 1);
+        assert_eq!(decoded.dtcs[0].code, 0x012345);
+        assert!(decoded.dtcs[0].confirmed);
+    }
+
+    #[test]
+    fn dtc_entry_from_dtc() {
+        let dtc = Dtc {
+            code: 0xABCDEF,
+            status: 0x0C,
+        };
+        let entry = DtcEntry::from(dtc);
+        assert_eq!(entry.code, 0xABCDEF);
+        assert_eq!(entry.status, 0x0C);
+        assert!(entry.confirmed);
     }
 }

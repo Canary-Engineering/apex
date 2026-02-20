@@ -100,6 +100,17 @@ pub const MIN_BATTERY_VOLTAGE: f32 = 12.0;
 /// Recommended battery voltage for flashing.
 pub const RECOMMENDED_BATTERY_VOLTAGE: f32 = 13.2;
 
+/// Pre-flash warning messages based on write type and conditions.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PreFlashWarnings {
+    /// Whether a battery charger is recommended for this write type.
+    pub charger_recommended: bool,
+    /// Estimated flash duration as a human-readable string.
+    pub estimated_duration: String,
+    /// Ordered list of user instructions to display before flashing.
+    pub user_instructions: Vec<String>,
+}
+
 /// Build a default set of pre-flash conditions (all unchecked).
 ///
 /// The caller should update each condition's `met` field based on actual

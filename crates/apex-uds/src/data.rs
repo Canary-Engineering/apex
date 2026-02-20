@@ -40,3 +40,26 @@ impl CommonDid {
         }
     }
 }
+
+/// Battery voltage (BMW DID).
+///
+/// Response is 2 bytes big-endian; multiply raw value by 0.1 to get volts.
+pub const DID_BATTERY_VOLTAGE: u16 = 0xDD5C;
+
+/// ECU programming counter / flash counter (BMW DID).
+///
+/// Response is 2 bytes big-endian representing the number of times
+/// the ECU has been reprogrammed.
+pub const DID_PROGRAMMING_COUNTER: u16 = 0x2504;
+
+/// Application Software Identification — factory/delivery SW version (ISO 14229).
+///
+/// Returns the OEM software version the ECU shipped with, as opposed to
+/// the currently running version (DID 0xF189).
+pub const DID_APPLICATION_SW_ID: u16 = 0xF188;
+
+/// OBD-II readiness monitor status (BMW DID).
+///
+/// Returns raw readiness bytes indicating which emission monitors
+/// have completed their self-tests.
+pub const DID_OBD_READINESS: u16 = 0xF40B;
