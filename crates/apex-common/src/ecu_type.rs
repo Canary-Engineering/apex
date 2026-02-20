@@ -22,7 +22,7 @@
 //! - DID 0x2501 query (readMemorySegmentationTable)
 //! - ROM version lookup table
 //!
-//! See `dev/apex/ECU_MEMORY_MAPS.md` for full research and cross-validation.
+//! See `docs/ECU_MEMORY_MAPS.md` for full research and cross-validation.
 //!
 //! # ECU Types
 //!
@@ -56,9 +56,13 @@ pub enum EcuType {
     Mevd172,
     /// Bosch MG1 / MDG1 (B58, B48 engines, F/G-series).
     ///
-    /// UDS protocol, CRC security, **bench unlock required** before OBD flash.
-    /// Supported up to ~06/2020 production. Post-06/2020 may have additional
-    /// HSM protections.
+    /// UDS protocol, CRC security. Unlock requirement varies by production
+    /// date / firmware version:
+    /// - **Pre-03/2019**: no unlock needed (bootloader doesn't enforce RSA)
+    /// - **03/2019–06/2020**: OBD unlock (RSA present, bypassable)
+    /// - **Post-06/2020**: full bench unlock (HSM-protected)
+    ///
+    /// See [`crate::unlock::Mg1UnlockTier`] for details.
     Mg1,
     /// Bosch MD1 (S58 engine, G-series).
     ///
@@ -78,6 +82,9 @@ impl EcuType {
             crate::EngineFamily::N55 => EcuType::Mevd172,
             crate::EngineFamily::S55 => EcuType::Mevd172,
             crate::EngineFamily::S58 => EcuType::Md1,
+            // S63 maps to MG1 for newer F90 M5 / G-series.
+            // Old S63 (F10 M5, F12/F13 M6) uses MEVD17.2.8 — the caller
+            // must use EcuSubVariant::from_firmware() for correct detection.
             crate::EngineFamily::S63 => EcuType::Mg1,
             crate::EngineFamily::N13 => EcuType::Mevd172,
         }
@@ -91,10 +98,13 @@ impl EcuType {
         }
     }
 
-    /// Whether this ECU requires a bench unlock before OBD flashing.
+    /// Whether this ECU type *might* require a bench unlock (**conservative**).
     ///
-    /// MG1 and MD1 ECUs typically require a one-time physical bench unlock
-    /// before OBD flashing is possible/safe.
+    /// Returns `true` for all MG1 and MD1 ECUs. However, early-production
+    /// MG1CS003 ECUs (pre-03/2019 firmware) don't actually need any unlock.
+    ///
+    /// For precise results, use [`crate::unlock::unlock_requirement_for_firmware`]
+    /// with the ECU sub-variant and software version / production date.
     pub fn requires_bench_unlock(&self) -> bool {
         matches!(self, Self::Mg1 | Self::Md1)
     }
@@ -160,6 +170,9 @@ pub enum EcuSubVariant {
     /// Siemens MSD81 — Infineon TriCore TC1796.
     /// Used by N54 (E-series, later production).
     Msd81,
+    /// Bosch MD1CP002 — Infineon AURIX TC298.
+    /// Used by S58 (G80 M3, G82 M4).
+    Md1,
 }
 
 impl EcuSubVariant {
@@ -170,6 +183,7 @@ impl EcuSubVariant {
             Self::Mevd172 | Self::Mevd1728 => EcuType::Mevd172,
             Self::Msd80 => EcuType::Msd80,
             Self::Msd81 => EcuType::Msd81,
+            Self::Md1 => EcuType::Md1,
         }
     }
 
@@ -177,7 +191,7 @@ impl EcuSubVariant {
     pub fn processor(&self) -> &'static str {
         match self {
             Self::Mg1cs003 => "NXP MPC5777M",
-            Self::Mg1cs024 | Self::Mg1cs201 => "Infineon AURIX TC298",
+            Self::Mg1cs024 | Self::Mg1cs201 | Self::Md1 => "Infineon AURIX TC298",
             Self::Mevd172 | Self::Mevd1728 => "Infineon TriCore TC1797",
             Self::Msd80 | Self::Msd81 => "Infineon TriCore TC1796",
         }
@@ -201,7 +215,24 @@ impl EcuSubVariant {
             s if s.starts_with("MEVD17.2") => Some(Self::Mevd172),
             "MSD80" => Some(Self::Msd80),
             "MSD81" => Some(Self::Msd81),
+            "MD1CP002" | "MD1" => Some(Self::Md1),
             _ => None,
+        }
+    }
+
+    /// Memory map for this specific sub-variant.
+    ///
+    /// More precise than `EcuType::memory_map()` which uses a default
+    /// for the entire ECU family. Prefer this when the sub-variant is known.
+    pub fn memory_map(&self) -> EcuMemoryMap {
+        match self {
+            Self::Mg1cs003 => MG1_MEMORY_MAP,
+            Self::Mg1cs024 => MG1CS024_MEMORY_MAP,
+            Self::Mg1cs201 => MG1_MEMORY_MAP, // same flash extent as CS003
+            Self::Mevd172 | Self::Mevd1728 => MEVD172_MEMORY_MAP,
+            Self::Msd80 => MSD80_MEMORY_MAP,
+            Self::Msd81 => MSD81_MEMORY_MAP,
+            Self::Md1 => MD1_MEMORY_MAP,
         }
     }
 }
@@ -216,6 +247,7 @@ impl std::fmt::Display for EcuSubVariant {
             Self::Mevd1728 => write!(f, "MEVD17.2.8"),
             Self::Msd80 => write!(f, "MSD80"),
             Self::Msd81 => write!(f, "MSD81"),
+            Self::Md1 => write!(f, "MD1CP002"),
         }
     }
 }
@@ -271,17 +303,34 @@ impl MemorySector {
     /// UDS `RequestDownload` and `RequestUpload` expect addresses in the
     /// `0x80xxxxxx` range (TriCore PFlash cached mirror). This adds
     /// [`PFLASH_BASE`] to the flash offset.
+    ///
+    /// # Precondition
+    ///
+    /// `self.start` must be less than `u32::MAX - PFLASH_BASE` (i.e. the
+    /// sector start must fit within the PFlash address space). All known
+    /// ECU memory maps satisfy this. Uses `wrapping_add` to make overflow
+    /// behaviour explicit rather than panicking.
     pub const fn uds_address(&self) -> u32 {
-        PFLASH_BASE + self.start
+        PFLASH_BASE.wrapping_add(self.start)
+    }
+
+    /// Checked variant of [`uds_address`](Self::uds_address).
+    ///
+    /// Returns `None` if `PFLASH_BASE + self.start` would overflow `u32`.
+    pub fn checked_uds_address(&self) -> Option<u32> {
+        PFLASH_BASE.checked_add(self.start)
     }
 }
 
 /// ECU flash memory layout and communication parameters.
 ///
-/// **UNVERIFIED** — derived from RFTX flasher source only. All addresses are
-/// UDS logical addresses used in `RequestDownload`/`RequestUpload` and may not
-/// match the physical processor flash layout or firmware binary offsets.
-/// See module-level safety note.
+/// Verified via cross-validation of MHD v5.18.0 (207 ROMs), BM3 v3.1.1, and
+/// MG Flasher v478 (11 stock bootloader binaries). See `docs/ECU_MEMORY_MAPS.md`.
+///
+/// The "Bootloader" sector represents the entire **protected region** (bootloader
+/// binary + program code) up to `cal_start`. The actual bootloader executable is
+/// smaller (e.g. 229,088 bytes for MG1/MD1 — see
+/// [`apex_flash::bootloader::MG1_BOOTLOADER_BINARY_SIZE`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EcuMemoryMap {
     /// UDS logical start address of the ECU's flash region.
@@ -301,9 +350,9 @@ pub struct EcuMemoryMap {
 impl EcuMemoryMap {
     /// Get the calibration sector (the writable tune data area).
     ///
-    /// Returns `None` if no unprotected sector is found.
+    /// Returns `None` if no sector named "Calibration" is found.
     pub fn calibration_sector(&self) -> Option<&MemorySector> {
-        self.sectors.iter().find(|s| !s.protected)
+        self.sectors.iter().find(|s| s.name == "Calibration")
     }
 
     /// Get the bootloader sector.
@@ -325,14 +374,32 @@ impl EcuMemoryMap {
     ///
     /// `cal_start_offset` is a flash offset (NOT a PFlash address). If you have
     /// a PFlash address like `0x80200000`, subtract [`PFLASH_BASE`] first.
-    pub fn with_cal_start(&self, cal_start_offset: u32) -> OwnedEcuMemoryMap {
-        let flash_end = self.flash_start + self.flash_size;
+    pub fn with_cal_start(&self, cal_start_offset: u32) -> Option<OwnedEcuMemoryMap> {
+        let flash_end = self.flash_start.checked_add(self.flash_size)?;
+
+        if cal_start_offset >= flash_end {
+            return None;
+        }
+
+        for sector in self.sectors.iter() {
+            if sector.name == "Calibration" {
+                continue;
+            }
+            let sector_end = sector.start.checked_add(sector.size).unwrap_or(u32::MAX);
+            if cal_start_offset >= sector.start && cal_start_offset < sector_end {
+                return None;
+            }
+        }
+
         let cal_size = flash_end.saturating_sub(cal_start_offset);
 
-        let mut sectors = Vec::new();
-        if let Some(bl) = self.bootloader_sector() {
-            sectors.push(*bl);
-        }
+        let mut sectors: Vec<MemorySector> = self
+            .sectors
+            .iter()
+            .filter(|s| s.name != "Calibration")
+            .copied()
+            .collect();
+
         sectors.push(MemorySector {
             name: "Calibration",
             start: cal_start_offset,
@@ -340,14 +407,14 @@ impl EcuMemoryMap {
             protected: false,
         });
 
-        OwnedEcuMemoryMap {
+        Some(OwnedEcuMemoryMap {
             flash_start: self.flash_start,
             flash_size: self.flash_size,
             block_size: self.block_size,
             transfer_size: self.transfer_size,
             erase_required: self.erase_required,
             sectors,
-        }
+        })
     }
 }
 
@@ -367,7 +434,7 @@ pub struct OwnedEcuMemoryMap {
 
 impl OwnedEcuMemoryMap {
     pub fn calibration_sector(&self) -> Option<&MemorySector> {
-        self.sectors.iter().find(|s| !s.protected)
+        self.sectors.iter().find(|s| s.name == "Calibration")
     }
 
     pub fn bootloader_sector(&self) -> Option<&MemorySector> {
@@ -548,6 +615,36 @@ pub const MG1_MEMORY_MAP: EcuMemoryMap = EcuMemoryMap {
     sectors: MG1_SECTORS,
 };
 
+/// MG1CS024 (B58 Gen2, TC298) memory sectors.
+///
+/// Processor: Infineon AURIX TC298.
+/// Total flash: 28.25 MB (0x1C40000).
+/// MHD cal_start range: 0x0A0000–0x0E0000 across 4 ROM versions.
+const MG1CS024_SECTORS: &[MemorySector] = &[
+    MemorySector {
+        name: "Bootloader",
+        start: 0x00_0000,
+        size: 0x0A_0000, // protected region up to earliest known cal_start
+        protected: true,
+    },
+    MemorySector {
+        name: "Calibration",
+        start: 0x0A_0000,
+        size: 0x1BA_0000, // flash_end(0x1C40000) - earliest cal_start(0x0A0000)
+        protected: false,
+    },
+];
+
+/// MG1CS024 memory map (B58 Gen2, TC298 — 28.25 MB flash).
+pub const MG1CS024_MEMORY_MAP: EcuMemoryMap = EcuMemoryMap {
+    flash_start: 0x00_0000,
+    flash_size: MG1CS024_FLASH_EXTENT,
+    block_size: 0x4000,    // 16 KB
+    transfer_size: 0x400,  // 1 KB
+    erase_required: true,
+    sectors: MG1CS024_SECTORS,
+};
+
 /// MD1 (S58) memory sectors.
 ///
 /// Processor: Infineon AURIX TC298.
@@ -649,14 +746,17 @@ pub struct CalStartInfo {
 /// The ROM database lookup (priority 2 in the full cascade) is handled
 /// separately via [`crate::rom_db::lookup`] since it requires `EcuId`,
 /// not just firmware bytes.
-pub fn determine_cal_start(firmware: &[u8], ecu_type: EcuType) -> CalStartInfo {
+pub fn determine_cal_start(
+    firmware: &[u8],
+    ecu_type: EcuType,
+) -> Result<CalStartInfo, crate::CanaryError> {
     if let (Some(pflash_addr), _) = crate::checksum::extract_cal_start_from_deadbeef(firmware) {
         if let Some(offset) = crate::checksum::pflash_to_offset(pflash_addr) {
-            return CalStartInfo {
+            return Ok(CalStartInfo {
                 cal_start_offset: offset as u32,
                 source: CalStartSource::Ercosek,
                 pflash_address: pflash_addr,
-            };
+            });
         }
     }
 
@@ -664,13 +764,15 @@ pub fn determine_cal_start(firmware: &[u8], ecu_type: EcuType) -> CalStartInfo {
     let default_offset = map
         .calibration_sector()
         .map(|s| s.start)
-        .unwrap_or(0x13_0000);
+        .ok_or_else(|| {
+            crate::CanaryError::Internal("ECU memory map has no Calibration sector".into())
+        })?;
 
-    CalStartInfo {
+    Ok(CalStartInfo {
         cal_start_offset: default_offset,
         source: CalStartSource::MemoryMapDefault,
-        pflash_address: PFLASH_BASE + default_offset,
-    }
+        pflash_address: PFLASH_BASE.wrapping_add(default_offset),
+    })
 }
 
 /// BMW-specific UDS Data Identifiers (DIDs).
@@ -796,6 +898,7 @@ mod tests {
         assert_eq!(MSD81_MEMORY_MAP.flash_size, 0x81_0000);
         assert_eq!(MEVD172_MEMORY_MAP.flash_size, 0xC4_0000);
         assert_eq!(MG1_MEMORY_MAP.flash_size, 0x91_0000);
+        assert_eq!(MG1CS024_MEMORY_MAP.flash_size, 0x1C4_0000);
         assert_eq!(MD1_MEMORY_MAP.flash_size, 0x1E6_0000);
     }
 
@@ -806,6 +909,7 @@ mod tests {
             ("MSD81", MSD81_MEMORY_MAP),
             ("MEVD172", MEVD172_MEMORY_MAP),
             ("MG1", MG1_MEMORY_MAP),
+            ("MG1CS024", MG1CS024_MEMORY_MAP),
             ("MD1", MD1_MEMORY_MAP),
         ];
         for (name, map) in &maps {
@@ -862,6 +966,7 @@ mod tests {
             MSD81_MEMORY_MAP,
             MEVD172_MEMORY_MAP,
             MG1_MEMORY_MAP,
+            MG1CS024_MEMORY_MAP,
             MD1_MEMORY_MAP,
         ];
         for map in &maps {
@@ -893,12 +998,49 @@ mod tests {
     #[test]
     fn with_cal_start_adjusts_calibration_sector() {
         let map = MG1_MEMORY_MAP;
-        let adjusted = map.with_cal_start(0x20_0000);
+        let adjusted = map.with_cal_start(0x20_0000).unwrap();
         let cal = adjusted.calibration_sector().unwrap();
         assert_eq!(cal.start, 0x20_0000);
         assert_eq!(cal.size, MG1_FLASH_EXTENT - 0x20_0000);
         assert!(!cal.protected);
         assert!(adjusted.bootloader_sector().is_some());
+    }
+
+    #[test]
+    fn with_cal_start_rejects_out_of_range() {
+        let map = MG1_MEMORY_MAP;
+        assert!(map.with_cal_start(MG1_FLASH_EXTENT).is_none());
+        assert!(map.with_cal_start(u32::MAX).is_none());
+    }
+
+    #[test]
+    fn with_cal_start_rejects_bootloader_overlap() {
+        let map = MG1_MEMORY_MAP;
+        assert!(map.with_cal_start(0x00_0001).is_none());
+    }
+
+    #[test]
+    fn with_cal_start_preserves_non_calibration_sectors() {
+        let sectors: &'static [MemorySector] = Box::leak(Box::new([
+            MemorySector { name: "Bootloader", start: 0, size: 0x10000, protected: true },
+            MemorySector { name: "Program", start: 0x10000, size: 0x20000, protected: true },
+            MemorySector { name: "Calibration", start: 0x30000, size: 0x50000, protected: false },
+        ]));
+        let map = EcuMemoryMap {
+            flash_start: 0,
+            flash_size: 0x80000,
+            block_size: 0x4000,
+            transfer_size: 0x400,
+            erase_required: true,
+            sectors,
+        };
+
+        let adjusted = map.with_cal_start(0x40000).unwrap();
+        assert!(adjusted.bootloader_sector().is_some());
+        assert!(adjusted.program_sector().is_some(), "Program sector should be preserved");
+        let cal = adjusted.calibration_sector().unwrap();
+        assert_eq!(cal.start, 0x40000);
+        assert_eq!(cal.size, 0x80000 - 0x40000);
     }
 
     #[test]
@@ -908,7 +1050,7 @@ mod tests {
         firmware[32..36].copy_from_slice(&0x0015_FC04u32.to_le_bytes());
         firmware[36..40].copy_from_slice(&0x8020_0000u32.to_le_bytes());
 
-        let info = determine_cal_start(&firmware, EcuType::Mg1);
+        let info = determine_cal_start(&firmware, EcuType::Mg1).unwrap();
         assert_eq!(info.cal_start_offset, 0x20_0000);
         assert_eq!(info.source, CalStartSource::Ercosek);
         assert_eq!(info.pflash_address, 0x8020_0000);
@@ -917,7 +1059,7 @@ mod tests {
     #[test]
     fn determine_cal_start_fallback_to_default() {
         let firmware = vec![0u8; 64];
-        let info = determine_cal_start(&firmware, EcuType::Mg1);
+        let info = determine_cal_start(&firmware, EcuType::Mg1).unwrap();
         assert_eq!(info.cal_start_offset, 0x13_0000);
         assert_eq!(info.source, CalStartSource::MemoryMapDefault);
     }

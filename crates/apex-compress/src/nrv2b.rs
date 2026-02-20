@@ -508,7 +508,7 @@ pub fn nrv2b_decompress(src: &[u8], max_output: usize) -> Result<Vec<u8>, Nrv2bE
         if m_len == 0 {
             m_len = 1;
             loop {
-                m_len = m_len * 2 + r.get_bit()? as usize;
+                m_len = m_len.saturating_mul(2).saturating_add(r.get_bit()? as usize);
                 if m_len >= max_output {
                     return Err(Nrv2bError::OutputOverrun { max: max_output });
                 }
@@ -529,7 +529,7 @@ pub fn nrv2b_decompress(src: &[u8], max_output: usize) -> Result<Vec<u8>, Nrv2bE
                 position: dst.len(),
             });
         }
-        if dst.len() + m_len + 1 > max_output {
+        if m_len + 1 > max_output.saturating_sub(dst.len()) {
             return Err(Nrv2bError::OutputOverrun { max: max_output });
         }
 

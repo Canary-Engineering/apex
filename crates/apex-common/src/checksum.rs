@@ -25,6 +25,21 @@
 
 use std::fmt;
 
+use crate::ecu_type::PFLASH_BASE;
+
+fn read_u32_le(data: &[u8], offset: usize) -> Option<u32> {
+    data.get(offset..offset + 4)
+        .and_then(|s| s.try_into().ok())
+        .map(u32::from_le_bytes)
+}
+
+#[allow(dead_code)]
+fn read_u32_be(data: &[u8], offset: usize) -> Option<u32> {
+    data.get(offset..offset + 4)
+        .and_then(|s| s.try_into().ok())
+        .map(u32::from_be_bytes)
+}
+
 /// Sentinel value used as the table header in Bosch ERCOSEK firmware.
 pub const ERCOSEK_SENTINEL: u32 = 0xDEAD_BEEF;
 
@@ -36,9 +51,6 @@ pub const SEGMENT_DELIM_B: u32 = 0xCAFE_AFFE;
 
 /// Mask value commonly found in TriCore/MPC5777M checksum configurations.
 pub const COMMON_CHECKSUM_MASK: u32 = 0x0007_FF00;
-
-/// TriCore PFlash cached mirror base address.
-pub const PFLASH_BASE: u32 = 0x8000_0000;
 
 /// Checksum algorithm type, as determined by the `checksumFlags` or
 /// `checksumsAlgorithmIndex` fields in the ERCOSEK record.
@@ -159,7 +171,7 @@ pub fn fix_bosch10_le(
     target: u32,
     correction_ptr: usize,
 ) -> bool {
-    if correction_ptr + 4 > data.len() || correction_ptr < from || correction_ptr >= to {
+    if correction_ptr + 4 > data.len() || correction_ptr < from || correction_ptr + 4 > to {
         return false;
     }
 
@@ -210,7 +222,7 @@ pub fn fix_bosch10_be(
     target: u32,
     correction_ptr: usize,
 ) -> bool {
-    if correction_ptr + 4 > data.len() || correction_ptr < from || correction_ptr >= to {
+    if correction_ptr + 4 > data.len() || correction_ptr < from || correction_ptr + 4 > to {
         return false;
     }
 
@@ -440,34 +452,12 @@ pub fn parse_ercosek(firmware: &[u8]) -> ErcosekAnalysis {
         };
 
         let header = SegmentHeader {
-            word0: u32::from_le_bytes(
-                firmware[header_offset..header_offset + 4].try_into().unwrap(),
-            ),
-            word1: u32::from_le_bytes(
-                firmware[header_offset + 4..header_offset + 8]
-                    .try_into()
-                    .unwrap(),
-            ),
-            flags: u32::from_le_bytes(
-                firmware[header_offset + 8..header_offset + 12]
-                    .try_into()
-                    .unwrap(),
-            ),
-            checksum_or_index: u32::from_le_bytes(
-                firmware[header_offset + 12..header_offset + 16]
-                    .try_into()
-                    .unwrap(),
-            ),
-            word4: u32::from_le_bytes(
-                firmware[header_offset + 16..header_offset + 20]
-                    .try_into()
-                    .unwrap(),
-            ),
-            word5: u32::from_le_bytes(
-                firmware[header_offset + 20..header_offset + 24]
-                    .try_into()
-                    .unwrap(),
-            ),
+            word0: read_u32_le(firmware, header_offset).unwrap_or(0),
+            word1: read_u32_le(firmware, header_offset + 4).unwrap_or(0),
+            flags: read_u32_le(firmware, header_offset + 8).unwrap_or(0),
+            checksum_or_index: read_u32_le(firmware, header_offset + 12).unwrap_or(0),
+            word4: read_u32_le(firmware, header_offset + 16).unwrap_or(0),
+            word5: read_u32_le(firmware, header_offset + 20).unwrap_or(0),
         };
 
         segments.push(FirmwareSegment {
@@ -511,13 +501,10 @@ pub fn extract_cal_start_from_deadbeef(firmware: &[u8]) -> (Option<u32>, Option<
 
         let cal_offset = idx + 36;
         if cal_offset + 4 <= firmware.len() {
-            let cal_val =
-                u32::from_le_bytes(firmware[cal_offset..cal_offset + 4].try_into().unwrap());
+            let cal_val = read_u32_le(firmware, cal_offset).unwrap_or(0);
             if (0x8010_0000..=0x8200_0000).contains(&cal_val) {
                 let size_offset = idx + 32;
-                let pst_size = u32::from_le_bytes(
-                    firmware[size_offset..size_offset + 4].try_into().unwrap(),
-                );
+                let pst_size = read_u32_le(firmware, size_offset).unwrap_or(0);
                 return (Some(cal_val), Some(pst_size));
             }
         }
@@ -629,21 +616,22 @@ pub fn parse_tc298_checksums(firmware: &[u8]) -> Option<Tc298Analysis> {
             break;
         }
 
-        let raw_from =
-            u32::from_le_bytes(firmware[base..base + 4].try_into().unwrap());
-        let raw_to =
-            u32::from_le_bytes(firmware[base + 4..base + 8].try_into().unwrap());
-        let init_mask_raw =
-            u32::from_le_bytes(firmware[base + 8..base + 12].try_into().unwrap());
-        let target =
-            u32::from_le_bytes(firmware[base + 12..base + 16].try_into().unwrap());
+        let raw_from = read_u32_le(firmware, base).unwrap_or(0);
+        let raw_to = read_u32_le(firmware, base + 4).unwrap_or(0);
+        let init_mask_raw = read_u32_le(firmware, base + 8).unwrap_or(0);
+        let target = read_u32_le(firmware, base + 12).unwrap_or(0);
 
         let type_byte = firmware[base + 0x0B];
 
-        let algorithm = if type_byte == TC298_TYPE_CRC32 {
-            ChecksumAlgorithm::Crc32
-        } else {
-            ChecksumAlgorithm::Bosch10
+        let algorithm = match type_byte {
+            TC298_TYPE_CRC32 => ChecksumAlgorithm::Crc32,
+            TC298_TYPE_BOSCH10 => ChecksumAlgorithm::Bosch10,
+            _ => {
+                tracing::warn!(
+                    "unknown TC298 checksum type byte: 0x{type_byte:02X}, treating as Bosch10"
+                );
+                ChecksumAlgorithm::Bosch10
+            }
         };
 
         records.push(Tc298ChecksumRecord {
@@ -657,9 +645,7 @@ pub fn parse_tc298_checksums(firmware: &[u8]) -> Option<Tc298Analysis> {
     }
 
     let has_deadbeef = firmware.len() >= 0x2_8004
-        && u32::from_le_bytes(
-            firmware[0x2_8000..0x2_8004].try_into().unwrap(),
-        ) == ERCOSEK_SENTINEL;
+        && read_u32_le(firmware, 0x2_8000) == Some(ERCOSEK_SENTINEL);
 
     Some(Tc298Analysis {
         record_count,
@@ -674,7 +660,7 @@ pub fn parse_tc298_checksums(firmware: &[u8]) -> Option<Tc298Analysis> {
 /// followed by external QSPI flash data. Checksum addresses beyond the
 /// 0x800000 boundary need correction: `address -= 0x600000`.
 pub fn fix_offset_for_external_flash(address: u32) -> u32 {
-    if address > TC298_INTERNAL_FLASH_BOUNDARY {
+    if address >= TC298_INTERNAL_FLASH_BOUNDARY {
         address - TC298_EXTERNAL_FLASH_CORRECTION
     } else {
         address
@@ -966,7 +952,7 @@ mod tests {
     fn external_flash_offset_correction() {
         assert_eq!(fix_offset_for_external_flash(0x100), 0x100);
         assert_eq!(fix_offset_for_external_flash(0x7F_FFFF), 0x7F_FFFF);
-        assert_eq!(fix_offset_for_external_flash(0x80_0000), 0x80_0000);
+        assert_eq!(fix_offset_for_external_flash(0x80_0000), 0x20_0000);
         assert_eq!(fix_offset_for_external_flash(0x80_0001), 0x20_0001);
         assert_eq!(fix_offset_for_external_flash(0x90_0000), 0x30_0000);
     }

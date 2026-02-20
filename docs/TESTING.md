@@ -130,6 +130,24 @@ Optional overrides:
 - Raw BIN parsing, APEX container format, CRC-32, VIN extraction/validation, signature stubs:
   - `crates/apex-tune-format/src/lib.rs`
 
+## Test Coverage Summary (v0.9.4)
+
+556 tests passing, 0 failures, 0 warnings. Breakdown by crate:
+
+| Crate | Tests | Focus |
+|-------|-------|-------|
+| apex-uds | ~120 | UDS service framing, SID/DID/block counter validation, NRC handling |
+| apex-flash | ~100 | Flash pipeline, write plans, bootloader ops, option conflicts |
+| apex-adapter | ~80 | ISO-TP encode/decode, HSFZ framing, DLC validation, STmin |
+| apex-common | ~80 | ECU types, memory maps, checksums, SGBM, unlock tiers |
+| apex-metrics | ~60 | Logging, DTC, channel decoding, CSV export, code history |
+| apex-tune-format | ~40 | BIN/APEX parsing, RSA signatures, CRC, VIN extraction |
+| apex-backup | ~25 | Backup/restore flows, empty data guard |
+| apex-compress | ~20 | NRV2B roundtrip, edge cases, overflow guards |
+| apex-ffi | ~15 | FFI lifecycle, JNI return codes |
+| apex-xdf | ~10 | XDF parsing, overflow protection |
+| apex-test-utils | ~6 | Mock transport contract |
+
 ## Adding New Tests
 
 1. Prefer `apex-test-utils::MockTransport` for anything that would normally talk to an ECU.

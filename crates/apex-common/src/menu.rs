@@ -183,9 +183,9 @@ pub fn cel_pattern_for_page(page: MenuPage) -> CelBlinkPattern {
 /// Converts a page + selection into the RPM needle value displayed to the driver.
 pub fn rpm_for_selection(page: MenuPage, selection: u8) -> u16 {
     match page {
-        MenuPage::MapSwitch => u16::from(selection) * 1000,
-        MenuPage::ExhaustFlap => u16::from(selection) * 1000,
-        MenuPage::EthanolView => u16::from(selection) * 100,
+        MenuPage::MapSwitch => u16::from(selection).saturating_mul(1000),
+        MenuPage::ExhaustFlap => u16::from(selection).saturating_mul(1000),
+        MenuPage::EthanolView => u16::from(selection).saturating_mul(100),
     }
 }
 

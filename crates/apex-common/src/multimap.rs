@@ -50,7 +50,7 @@ pub enum MapSwitchMethod {
 /// Request to set the active map (for runtime switch or flash-time default).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MapSwitchRequest {
-    /// The map slot to activate (0-based).
+    /// The map slot to activate (1-based: 1 = Map 1, 2 = Map 2, etc.).
     pub slot: MapSlot,
 }
 

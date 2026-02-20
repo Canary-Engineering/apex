@@ -12,6 +12,7 @@
 //! - This transport ignores echo frames and unrelated module frames.
 
 use std::net::{IpAddr, Ipv4Addr};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use apex_common::CanaryError;
@@ -40,7 +41,7 @@ const MAX_HSFZ_LEN: usize = 0x20_000;
 
 /// Wireless OBD adapter transport (HSFZ over TCP).
 pub struct WifiAdapter {
-    connected: bool,
+    connected: AtomicBool,
     info: AdapterInfo,
     address: IpAddr,
     port: u16,
@@ -61,7 +62,7 @@ impl WifiAdapter {
     /// Create a new WiFi adapter instance for the given adapter IP address.
     pub fn new_with(address: IpAddr) -> Self {
         Self {
-            connected: false,
+            connected: AtomicBool::new(false),
             info: AdapterInfo {
                 name: "WiFi / HSFZ".into(),
                 connection_type: ConnectionType::Wifi {
@@ -106,7 +107,14 @@ impl WifiAdapter {
         self.dst_addr
     }
 
-    fn build_frame(&self, ty: u16, payload: &[u8]) -> Vec<u8> {
+    fn build_frame(&self, ty: u16, payload: &[u8]) -> Result<Vec<u8>, CanaryError> {
+        if payload.len() + 2 > MAX_HSFZ_LEN {
+            return Err(CanaryError::Internal(format!(
+                "HSFZ payload too large: {} bytes (max {})",
+                payload.len(),
+                MAX_HSFZ_LEN - 2
+            )));
+        }
         // LENGTH counts [SRC, DST, PAYLOAD...]
         let len = (payload.len() + 2) as u32;
         let mut out = Vec::with_capacity(4 + 2 + 2 + payload.len());
@@ -115,12 +123,13 @@ impl WifiAdapter {
         out.push(self.src_addr);
         out.push(self.dst_addr);
         out.extend_from_slice(payload);
-        out
+        Ok(out)
     }
 
     async fn read_frame(
         stream: &mut tokio::net::TcpStream,
         timeout: Duration,
+        connected: &AtomicBool,
     ) -> Result<(u16, u8, u8, Bytes), CanaryError> {
         let start = Instant::now();
 
@@ -130,15 +139,23 @@ impl WifiAdapter {
             .map_err(|_| CanaryError::Timeout {
                 timeout_ms: timeout.as_millis() as u64,
             })?
-            .map_err(|e| CanaryError::ConnectionLost {
-                reason: format!("tcp read length: {e}"),
+            .map_err(|e| {
+                connected.store(false, Ordering::Release);
+                CanaryError::ConnectionLost {
+                    reason: format!("tcp read length: {e}"),
+                }
             })?;
         let len = u32::from_be_bytes(len_buf) as usize;
         if len > MAX_HSFZ_LEN {
+            connected.store(false, Ordering::Release);
             return Err(CanaryError::Internal(format!(
                 "HSFZ frame too large: len={len} > max={MAX_HSFZ_LEN}"
             )));
         }
+
+        // Past this point the length header has been consumed. Any read
+        // failure leaves the TCP stream desynchronized — mark the
+        // connection as broken so callers don't attempt further I/O.
 
         let elapsed = start.elapsed();
         if elapsed >= timeout {
@@ -151,16 +168,23 @@ impl WifiAdapter {
         let mut ty_buf = [0u8; 2];
         tokio::time::timeout(remaining, stream.read_exact(&mut ty_buf))
             .await
-            .map_err(|_| CanaryError::Timeout {
-                timeout_ms: timeout.as_millis() as u64,
+            .map_err(|_| {
+                connected.store(false, Ordering::Release);
+                CanaryError::Timeout {
+                    timeout_ms: timeout.as_millis() as u64,
+                }
             })?
-            .map_err(|e| CanaryError::ConnectionLost {
-                reason: format!("tcp read type: {e}"),
+            .map_err(|e| {
+                connected.store(false, Ordering::Release);
+                CanaryError::ConnectionLost {
+                    reason: format!("partial HSFZ frame read (type), stream desynchronized: {e}"),
+                }
             })?;
         let ty = u16::from_be_bytes(ty_buf);
 
         let elapsed = start.elapsed();
         if elapsed >= timeout {
+            connected.store(false, Ordering::Release);
             return Err(CanaryError::Timeout {
                 timeout_ms: timeout.as_millis() as u64,
             });
@@ -168,6 +192,7 @@ impl WifiAdapter {
         let remaining = timeout.saturating_sub(elapsed);
 
         if len < 2 {
+            connected.store(false, Ordering::Release);
             return Err(CanaryError::Internal(format!(
                 "HSFZ frame length too small: {len}"
             )));
@@ -175,11 +200,17 @@ impl WifiAdapter {
         let mut body = vec![0u8; len];
         tokio::time::timeout(remaining, stream.read_exact(&mut body))
             .await
-            .map_err(|_| CanaryError::Timeout {
-                timeout_ms: timeout.as_millis() as u64,
+            .map_err(|_| {
+                connected.store(false, Ordering::Release);
+                CanaryError::Timeout {
+                    timeout_ms: timeout.as_millis() as u64,
+                }
             })?
-            .map_err(|e| CanaryError::ConnectionLost {
-                reason: format!("tcp read body: {e}"),
+            .map_err(|e| {
+                connected.store(false, Ordering::Release);
+                CanaryError::ConnectionLost {
+                    reason: format!("partial HSFZ frame read (body), stream desynchronized: {e}"),
+                }
             })?;
 
         let src = body[0];
@@ -203,7 +234,8 @@ impl WifiAdapter {
             }
             let remaining = timeout.saturating_sub(elapsed);
 
-            let (ty, src, dst, payload) = Self::read_frame(stream, remaining).await?;
+            let (ty, src, dst, payload) =
+                Self::read_frame(stream, remaining, &self.connected).await?;
 
             match ty {
                 HSFZ_TYPE_ECHO => continue,
@@ -243,28 +275,37 @@ impl Transport for WifiAdapter {
 
     async fn connect(&mut self) -> Result<(), CanaryError> {
         let addr = (self.address, self.port);
-        let stream = tokio::net::TcpStream::connect(addr).await.map_err(|e| {
-            CanaryError::ConnectionLost {
-                reason: format!("connect {addr:?}: {e}"),
-            }
+        let stream = tokio::time::timeout(
+            Duration::from_secs(5),
+            tokio::net::TcpStream::connect(addr),
+        )
+        .await
+        .map_err(|_| CanaryError::Timeout { timeout_ms: 5000 })?
+        .map_err(|e| CanaryError::ConnectionLost {
+            reason: format!("connect {addr:?}: {e}"),
         })?;
         let _ = stream.set_nodelay(true);
         self.stream = Some(tokio::sync::Mutex::new(stream));
-        self.connected = true;
+        self.connected.store(true, Ordering::Release);
         Ok(())
     }
 
     async fn disconnect(&mut self) -> Result<(), CanaryError> {
         self.stream = None;
-        self.connected = false;
+        self.connected.store(false, Ordering::Release);
         Ok(())
     }
 
     fn is_connected(&self) -> bool {
-        self.connected
+        self.connected.load(Ordering::Acquire)
     }
 
     async fn send_receive(&self, request: &Bytes, timeout: Duration) -> Result<Bytes, CanaryError> {
+        if !self.is_connected() {
+            return Err(CanaryError::ConnectionLost {
+                reason: "adapter not connected".into(),
+            });
+        }
         let mut guard = self
             .stream
             .as_ref()
@@ -272,22 +313,36 @@ impl Transport for WifiAdapter {
             .lock()
             .await;
 
-        let frame = self.build_frame(HSFZ_TYPE_MESSAGE, request.as_ref());
+        let frame = self.build_frame(HSFZ_TYPE_MESSAGE, request.as_ref())?;
         guard
             .write_all(&frame)
             .await
-            .map_err(|e| CanaryError::ConnectionLost {
-                reason: format!("tcp write: {e}"),
+            .map_err(|e| {
+                self.connected.store(false, Ordering::Release);
+                CanaryError::ConnectionLost {
+                    reason: format!("tcp write: {e}"),
+                }
             })?;
         guard
             .flush()
             .await
-            .map_err(|e| CanaryError::ConnectionLost {
-                reason: format!("tcp flush: {e}"),
+            .map_err(|e| {
+                self.connected.store(false, Ordering::Release);
+                CanaryError::ConnectionLost {
+                    reason: format!("tcp flush: {e}"),
+                }
             })?;
 
         // Read until we get the matching response, skipping echoes/other modules.
-        let mut resp = self.read_matching_response(&mut guard, timeout).await?;
+        let mut resp = self
+            .read_matching_response(&mut guard, timeout)
+            .await
+            .map_err(|e| {
+                if matches!(&e, CanaryError::ConnectionLost { .. }) {
+                    self.connected.store(false, Ordering::Release);
+                }
+                e
+            })?;
 
         // UDS "response pending" (NRC 0x78) is a valid intermediate response for
         // long-running operations. Keep reading until the final response arrives.
@@ -301,13 +356,26 @@ impl Transport for WifiAdapter {
                     timeout_ms: timeout.as_millis() as u64,
                 });
             }
-            resp = self.read_matching_response(&mut guard, timeout).await?;
+            resp = self
+                .read_matching_response(&mut guard, timeout)
+                .await
+                .map_err(|e| {
+                    if matches!(&e, CanaryError::ConnectionLost { .. }) {
+                        self.connected.store(false, Ordering::Release);
+                    }
+                    e
+                })?;
         }
 
         Ok(resp)
     }
 
     async fn send(&self, request: &Bytes) -> Result<(), CanaryError> {
+        if !self.is_connected() {
+            return Err(CanaryError::ConnectionLost {
+                reason: "adapter not connected".into(),
+            });
+        }
         let mut guard = self
             .stream
             .as_ref()
@@ -315,24 +383,30 @@ impl Transport for WifiAdapter {
             .lock()
             .await;
 
-        let frame = self.build_frame(HSFZ_TYPE_MESSAGE, request.as_ref());
+        let frame = self.build_frame(HSFZ_TYPE_MESSAGE, request.as_ref())?;
         guard
             .write_all(&frame)
             .await
-            .map_err(|e| CanaryError::ConnectionLost {
-                reason: format!("tcp write: {e}"),
+            .map_err(|e| {
+                self.connected.store(false, Ordering::Release);
+                CanaryError::ConnectionLost {
+                    reason: format!("tcp write: {e}"),
+                }
             })?;
         guard
             .flush()
             .await
-            .map_err(|e| CanaryError::ConnectionLost {
-                reason: format!("tcp flush: {e}"),
+            .map_err(|e| {
+                self.connected.store(false, Ordering::Release);
+                CanaryError::ConnectionLost {
+                    reason: format!("tcp flush: {e}"),
+                }
             })?;
         Ok(())
     }
 
     fn adapter_info(&self) -> Option<&AdapterInfo> {
-        if self.connected {
+        if self.connected.load(Ordering::Acquire) {
             Some(&self.info)
         } else {
             None

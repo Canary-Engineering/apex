@@ -37,6 +37,7 @@ async fn flash_rejects_when_preflash_conditions_not_met_and_makes_no_requests() 
         recovery_base_dir: None,
         recovery_ecu_id: None,
         stock_backup_firmware: None,
+        xdf: None,
     };
 
     let err = flash_ecu(&mut uds, &config, None).await.unwrap_err();
@@ -72,6 +73,7 @@ async fn e2e_flash_b58_with_progress() {
         recovery_base_dir: None,
         recovery_ecu_id: None,
         stock_backup_firmware: None,
+        xdf: None,
     };
 
     let result = flash_ecu(&mut uds, &config, Some(&cb)).await.unwrap();
@@ -126,6 +128,7 @@ async fn e2e_flash_validates_tune_then_writes() {
         recovery_base_dir: None,
         recovery_ecu_id: None,
         stock_backup_firmware: None,
+        xdf: None,
     };
 
     let result = flash_ecu(&mut uds, &config, None).await.unwrap();
@@ -163,6 +166,7 @@ async fn e2e_flash_apex_container_tune() {
         recovery_base_dir: None,
         recovery_ecu_id: None,
         stock_backup_firmware: None,
+        xdf: None,
     };
     let result = flash_ecu(&mut uds, &config, None).await.unwrap();
     assert!(result.success);
@@ -207,6 +211,7 @@ async fn e2e_flash_all_engine_families() {
             recovery_base_dir: None,
             recovery_ecu_id: None,
             stock_backup_firmware: None,
+            xdf: None,
         };
         let result = flash_ecu(&mut uds, &config, None)
             .await
@@ -238,6 +243,7 @@ async fn e2e_trace_parity_map_flow() {
         recovery_base_dir: None,
         recovery_ecu_id: None,
         stock_backup_firmware: None,
+        xdf: None,
     };
     flash_ecu(&mut uds, &config, None).await.unwrap();
 
@@ -271,6 +277,7 @@ async fn e2e_trace_parity_full_flow() {
         recovery_base_dir: None,
         recovery_ecu_id: None,
         stock_backup_firmware: None,
+        xdf: None,
     };
     flash_ecu(&mut uds, &config, None).await.unwrap();
 
@@ -307,6 +314,7 @@ async fn e2e_trace_parity_stock_keep_unlock_with_reset() {
         recovery_base_dir: None,
         recovery_ecu_id: None,
         stock_backup_firmware: None,
+        xdf: None,
     };
     flash_ecu(&mut uds, &config, None).await.unwrap();
 

@@ -1,7 +1,6 @@
 use apex_common::checksum::{
     fix_bosch10_be, fix_bosch10_le, parse_ercosek, pflash_to_offset, ChecksumAlgorithm,
 };
-use apex_common::EcuType;
 
 /// Fix all ERCOSEK/Bosch10 checksums in the given calibration buffer.
 ///
@@ -10,14 +9,17 @@ use apex_common::EcuType;
 /// buffer-relative offsets, and writes correction values so the ECU accepts
 /// the modified data.
 ///
+/// `big_endian` indicates whether the ECU processor uses big-endian byte order.
+/// MD1 (AURIX TC298) is always big-endian. MG1 is usually little-endian
+/// (TC298/TriCore) but MG1CS003 on MPC5777M (PowerPC) is big-endian.
+///
 /// `cal_start` is the flash offset where the calibration region begins
 /// (e.g. 0x130000 for MG1). Records whose address range falls outside the
 /// buffer are silently skipped (they cover the program region, which isn't
 /// being modified).
 ///
 /// Returns the number of checksums that were corrected.
-pub fn fix_checksums(data: &mut [u8], ecu_type: EcuType, cal_start: u32) -> usize {
-    let big_endian = matches!(ecu_type, EcuType::Md1);
+pub fn fix_checksums(data: &mut [u8], big_endian: bool, cal_start: u32) -> usize {
 
     let analysis = parse_ercosek(data);
     let mut fixed = 0;
@@ -56,6 +58,9 @@ pub fn fix_checksums(data: &mut [u8], ecu_type: EcuType, cal_start: u32) -> usiz
         if buf_to > data.len() || buf_correction >= data.len() {
             continue;
         }
+        if buf_from >= buf_to {
+            continue;
+        }
 
         let corrected = if big_endian {
             fix_bosch10_be(
@@ -91,8 +96,9 @@ pub fn fix_checksums(data: &mut [u8], ecu_type: EcuType, cal_start: u32) -> usiz
 mod tests {
     use super::*;
     use apex_common::checksum::{
-        verify_bosch10_le, FLAGS_CALIBRATION, PFLASH_BASE, SEGMENT_DELIM_A, SEGMENT_DELIM_B,
+        verify_bosch10_le, FLAGS_CALIBRATION, SEGMENT_DELIM_A, SEGMENT_DELIM_B,
     };
+    use apex_common::PFLASH_BASE;
 
     /// Build a synthetic buffer with a single ERCOSEK calibration checksum record.
     ///
@@ -142,7 +148,7 @@ mod tests {
         let (valid_before, _) = verify_bosch10_le(&data, 0, data.len(), 0, 0xFFFFFFFF, 0);
         assert!(!valid_before, "should be invalid before fix");
 
-        let fixed = fix_checksums(&mut data, EcuType::Mg1, cal_start);
+        let fixed = fix_checksums(&mut data, false, cal_start);
         assert_eq!(fixed, 1);
 
         let (valid_after, _) = verify_bosch10_le(&data, 0, data.len(), 0, 0xFFFFFFFF, 0);
@@ -153,7 +159,7 @@ mod tests {
     fn fix_checksums_skips_out_of_range() {
         let cal_start = 0x130000u32;
         let mut data = vec![0u8; 0x100];
-        let fixed = fix_checksums(&mut data, EcuType::Mg1, cal_start);
+        let fixed = fix_checksums(&mut data, false, cal_start);
         assert_eq!(fixed, 0);
     }
 }

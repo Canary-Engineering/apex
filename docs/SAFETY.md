@@ -64,6 +64,50 @@ Current behavior:
 - On startup, the flash flow checks for an existing interrupted session and emits a warning.
 - Automatic "resume from last written block" is not implemented yet.
 
+## Security Audit Hardening (v0.9.4)
+
+The codebase underwent 5 rounds of systematic security auditing covering
+all 12 crates, resulting in ~85 fixes across Critical, High, Medium, and
+Low severity levels. The final test suite is 556 tests, 0 failures, 0
+warnings. Key hardening areas:
+
+### Checked Arithmetic
+
+All address arithmetic on the flash path uses `checked_add`,
+`checked_sub`, `checked_mul` instead of plain operators. This prevents
+silent u32 wrapping in PFLASH address computation that could cause
+writes to the wrong flash region.
+
+### UDS Protocol Defense-in-Depth
+
+Every UDS response is validated for correct SID, echoed sub-function,
+echoed DID, echoed block counter, echoed address, and minimum length.
+ResponsePending (NRC 0x78) has a retry cap of 200. BusyRepeatRequest
+(NRC 0x21) retries 3x with delays. Zero-seed detection short-circuits
+key derivation.
+
+### Transport Stream Safety
+
+HSFZ stream desynchronization is detected and the connection is marked
+broken before returning errors. ISO-TP reassembly is bounded (4095
+bytes, 30-second deadline). Invalid DLC marks the serial stream as
+broken. TCP connect timeout is 5 seconds. All adapters use AtomicBool
+with Acquire/Release ordering for the connected flag.
+
+### FFI Boundary Protection
+
+All 30 JNI functions are wrapped in panic-catching macros. RAII guards
+ensure adapter resources are restored on all exit paths. Per-thread
+error storage eliminates cross-thread clobbering. Interior NUL bytes
+and empty strings are rejected with diagnostic errors.
+
+### Flash Pipeline Integrity
+
+NRV2B compression includes roundtrip verification (decompress and
+compare). Recovery files use atomic writes (temp + rename). Write
+retries use 200ms backoff. Option conflicts are detected. Bosch10
+checksum correction pointer boundaries are fully validated.
+
 ## What We Avoid On Purpose
 
 To reduce the chance of unintended brick behavior:

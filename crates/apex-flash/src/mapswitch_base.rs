@@ -146,6 +146,13 @@ pub fn apply_mapswitch_base_force(
     let start = info.region_start as usize;
     let end = info.region_end as usize;
 
+    if start > end {
+        return Err(CanaryError::Internal(format!(
+            "MapSwitchBase region_start 0x{:X} exceeds region_end 0x{:X}",
+            start, end
+        )));
+    }
+
     if end > cal.len() {
         return Err(CanaryError::Internal(format!(
             "MapSwitchBase region end 0x{:X} exceeds calibration buffer size 0x{:X}",

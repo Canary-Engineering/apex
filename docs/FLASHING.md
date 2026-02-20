@@ -98,3 +98,59 @@ A separate module exists for bootloader-adjacent flows (unlock/re-lock style ops
 - not reachable from `flash_ecu`
 
 This is intentionally isolated to reduce the chance of accidental invocation.
+
+## Flash Pipeline Hardening (v0.9.4)
+
+### Checked Arithmetic
+
+All address arithmetic in the flash pipeline uses safe operations:
+
+- `PFLASH_BASE + offset` → `PFLASH_BASE.checked_add(offset).ok_or(...)`
+- `cal.start + cal.size` → `cal.start.checked_add(cal.size).ok_or(...)`
+- `slot_size * slot_count` → `slot_size.checked_mul(slot_count).ok_or(...)`
+- `program.start != cal.start + cal.size` → safe contiguity check
+
+This prevents silent u32 wrapping that could compute an address in the
+wrong flash region.
+
+### Compression Safety
+
+When NRV2B compression is used (MG1/MD1 ECUs):
+
+1. Data is compressed with `apex_compress::compress()`
+2. Compressed data is immediately decompressed with `decompress()`
+3. Decompressed output is compared byte-for-byte with the original
+4. If mismatch → flash aborts with `CanaryError::Internal`
+
+This catches any compression bug before it reaches the ECU.
+
+### Recovery File Integrity
+
+- Recovery points use atomic writes: data is written to a `.tmp` file,
+  then atomically renamed to the final path.
+- Corrupt recovery JSON (e.g., from a crash during write) is treated as
+  "no recovery point" with a `tracing::warn!`, not an error.
+
+### Option Conflict Detection
+
+`check_option_conflicts` detects incompatible flash option combinations:
+
+- `BoostPerGear` + `TorquePerGear` (both write to the same XDF table)
+- `Burble { level: Hard }` + `StartupRoar` (both write to Codeword Sound)
+
+### Checksum Correction
+
+- Bosch10 correction pointer boundary validation ensures the full 4-byte
+  correction word is within the summed range (was off-by-one before).
+- TC298 checksum algorithm detection uses explicit type byte matching
+  instead of a fallback default.
+- `fix_checksums` accepts explicit `big_endian: bool` parameter for
+  correct handling of MPC5777M (big-endian) vs TC298 (little-endian).
+
+### Write Plan Safety
+
+- `detect_write_type` uses checked arithmetic for size comparisons
+- `write_plan_for` validates contiguity with overflow-safe computation
+- `pre_flash_warnings` recommends battery charger for StockEraseUnlock
+  and StockKeepUnlock write types
+- Empty backup data is rejected before entering the flash pipeline

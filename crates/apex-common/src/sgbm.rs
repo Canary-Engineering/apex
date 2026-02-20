@@ -267,6 +267,7 @@ fn extract_known_ecu_pattern(s: &str) -> Option<String> {
         "MG1CS003", "MG1CS024", "MG1CS201",
         "MEVD17.2.8", "MEVD17.2",
         "MSD80", "MSD81", "MSD85",
+        "MD1CP002", "MD1",
     ];
 
     for pattern in &patterns {
@@ -323,7 +324,7 @@ fn find_block_boundary(firmware: &[u8], header_offset: usize) -> usize {
     ];
 
     for &bs in block_sizes {
-        let next_boundary = ((header_offset / bs) + 1) * bs;
+        let next_boundary = ((header_offset / bs) + 1).saturating_mul(bs);
         if next_boundary <= firmware.len() && next_boundary > header_offset {
             let gap = next_boundary - header_offset;
             if gap < 0x400 {

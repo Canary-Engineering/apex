@@ -36,6 +36,9 @@ pub fn encode_first_frame(data: &[u8]) -> Option<([u8; 8], &[u8])> {
     if data.len() <= ISO_TP_SINGLE_MAX {
         return None;
     }
+    if data.len() > 4095 {
+        return None;
+    }
     let len = data.len() as u16;
     let mut out = [0u8; 8];
     out[0] = 0x10 | ((len >> 8) & 0x0F) as u8;
@@ -126,6 +129,9 @@ pub fn unpack_kdcan_frame(buf: &[u8]) -> Option<(u32, u8, [u8; 8])> {
     let can_id =
         (buf[0] as u32) << 24 | (buf[1] as u32) << 16 | (buf[2] as u32) << 8 | buf[3] as u32;
     let dlc = buf[4];
+    if dlc == 0 || dlc > 8 {
+        return None;
+    }
     if buf.len() < 5 + dlc as usize {
         return None;
     }

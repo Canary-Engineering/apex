@@ -95,4 +95,55 @@ Routine IDs are ECU/ROM specific. The memory map currently provides some BMW-ori
 `ecu_reset(reset_type)` sends `[0x11, sub_function]`.
 
 If the ECU resets immediately and the request times out, the timeout is treated as success.
+`current_session` is only reset to Default on success or timeout, NOT on NRC errors
+(which indicate the ECU did not actually reset).
+
+## Memory Services (0x23 / 0x3D)
+
+- **ReadMemoryByAddress (0x23)**: `read_memory(addr, size)` reads ECU RAM. Validates
+  response SID (0x63), rejects address 0x00000000, and verifies data length matches
+  the requested size. Rejects size=0 requests.
+- **WriteMemoryByAddress (0x3D)**: `write_memory(addr, data)` writes ECU RAM. Validates
+  response SID (0x7D), rejects address 0x00000000 and empty data, and verifies the
+  echoed address matches.
+
+## IO Control (0x2F)
+
+`io_return_control(did, control, data)` for actuator overrides. Validates response
+SID (0x6F).
+
+## UDS Hardening (v0.9.4)
+
+The UDS layer received comprehensive validation hardening in the v0.9.4 audit:
+
+### Response Validation
+
+Every UDS response is now validated for:
+- **Correct response SID** (positive SID = request SID + 0x40) on 12 service methods
+- **Echoed sub-function** on `enter_session` and `security_access`
+- **Echoed DID** on `read_data_by_identifier`
+- **Echoed block counter** on `transfer_data_write` and `transfer_data_read`
+- **Echoed address** on `write_memory`
+- **Minimum response length** on all services
+
+### NRC Handling
+
+- **NRC 0x78 (ResponsePending)**: Retry cap of 200 (was unlimited). Polls with
+  ISO 14229 P2* timeout (5s).
+- **NRC 0x21 (BusyRepeatRequest)**: Retries 3× with 100ms delays. If the final
+  retry returns NRC 0x78, correctly chains into the pending handler.
+- **Zero-seed detection**: If the ECU returns an all-zero seed in SecurityAccess,
+  it is already unlocked — key derivation is skipped.
+
+### Input Validation
+
+- `clear_diagnostic_information` rejects `group_of_dtc > 0xFF_FFFF`
+- `switch_active_map` / `write_active_map_slot` reject slot=0
+- `read_memory` rejects size=0
+- `parse_transfer_max_block_len` rejects excessive `len_bytes`
+
+### CommonDid Corrections
+
+- `SoftwareVersion` corrected from 0xF195 to 0xF189
+- `CalibrationId` corrected from 0xF197 to 0xF194
 

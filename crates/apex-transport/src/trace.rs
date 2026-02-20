@@ -73,23 +73,16 @@ impl<T: Transport> TracedTransport<T> {
         out
     }
 
-    async fn ensure_file_open(&self) -> Result<(), CanaryError> {
-        let mut guard = self.file.lock().await;
-        if guard.is_some() {
-            return Ok(());
-        }
-        let f = tokio::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&self.cfg.path)
-            .await?;
-        *guard = Some(f);
-        Ok(())
-    }
-
     async fn log_line(&self, line: &str) -> Result<(), CanaryError> {
-        self.ensure_file_open().await?;
         let mut guard = self.file.lock().await;
+        if guard.is_none() {
+            let f = tokio::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&self.cfg.path)
+                .await?;
+            *guard = Some(f);
+        }
         let Some(f) = guard.as_mut() else {
             return Ok(());
         };
@@ -134,14 +127,20 @@ impl<T: Transport> Transport for TracedTransport<T> {
         let res = self.inner.connect().await;
         match &res {
             Ok(()) => {
-                let _ = self
+                if let Err(e) = self
                     .log_line(&format!("{} connect ok", Self::now_ms()))
-                    .await;
+                    .await
+                {
+                    tracing::warn!("trace log write failed: {e}");
+                }
             }
             Err(e) => {
-                let _ = self
+                if let Err(log_err) = self
                     .log_line(&format!("{} connect err {}", Self::now_ms(), e))
-                    .await;
+                    .await
+                {
+                    tracing::warn!("trace log write failed: {log_err}");
+                }
             }
         }
         res
@@ -149,9 +148,12 @@ impl<T: Transport> Transport for TracedTransport<T> {
 
     async fn disconnect(&mut self) -> Result<(), CanaryError> {
         let res = self.inner.disconnect().await;
-        let _ = self
+        if let Err(e) = self
             .log_line(&format!("{} disconnect {}", Self::now_ms(), res.is_ok()))
-            .await;
+            .await
+        {
+            tracing::warn!("trace log write failed: {e}");
+        }
 
         // Flush/close the log file on disconnect.
         let mut guard = self.file.lock().await;
@@ -167,26 +169,37 @@ impl<T: Transport> Transport for TracedTransport<T> {
     }
 
     async fn send_receive(&self, request: &Bytes, timeout: Duration) -> Result<Bytes, CanaryError> {
-        let _ = self.log_tx(request.as_ref(), timeout).await;
+        if let Err(e) = self.log_tx(request.as_ref(), timeout).await {
+            tracing::warn!("trace log write failed: {e}");
+        }
         let res = self.inner.send_receive(request, timeout).await;
         match &res {
             Ok(resp) => {
-                let _ = self.log_rx(resp.as_ref()).await;
+                if let Err(e) = self.log_rx(resp.as_ref()).await {
+                    tracing::warn!("trace log write failed: {e}");
+                }
             }
             Err(e) => {
-                let _ = self.log_err(&format!("send_receive: {e}")).await;
+                if let Err(log_err) = self.log_err(&format!("send_receive: {e}")).await {
+                    tracing::warn!("trace log write failed: {log_err}");
+                }
             }
         }
         res
     }
 
     async fn send(&self, request: &Bytes) -> Result<(), CanaryError> {
-        let _ = self
+        if let Err(e) = self
             .log_tx(request.as_ref(), Duration::from_millis(0))
-            .await;
+            .await
+        {
+            tracing::warn!("trace log write failed: {e}");
+        }
         let res = self.inner.send(request).await;
         if let Err(e) = &res {
-            let _ = self.log_err(&format!("send: {e}")).await;
+            if let Err(log_err) = self.log_err(&format!("send: {e}")).await {
+                tracing::warn!("trace log write failed: {log_err}");
+            }
         }
         res
     }
@@ -195,10 +208,14 @@ impl<T: Transport> Transport for TracedTransport<T> {
         let res = self.inner.receive(timeout).await;
         match &res {
             Ok(resp) => {
-                let _ = self.log_rx(resp.as_ref()).await;
+                if let Err(e) = self.log_rx(resp.as_ref()).await {
+                    tracing::warn!("trace log write failed: {e}");
+                }
             }
             Err(e) => {
-                let _ = self.log_err(&format!("receive: {e}")).await;
+                if let Err(log_err) = self.log_err(&format!("receive: {e}")).await {
+                    tracing::warn!("trace log write failed: {log_err}");
+                }
             }
         }
         res

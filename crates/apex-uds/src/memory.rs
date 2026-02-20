@@ -25,7 +25,7 @@
 //!
 //! # Placeholder RAM addresses
 //!
-//! All RAM addresses in this module are placeholders (`0x00000000`). Real
+//! All RAM addresses in this module are placeholders (`0xFFFFFFFF`). Real
 //! values are ROM-specific and require reverse engineering or traffic capture.
 
 /// UDS service ID: ReadMemoryByAddress.
@@ -52,42 +52,41 @@ pub const ADDR_LEN_FORMAT_2B_4B: u8 = 0x24;
 ///
 /// **Placeholder** — real address is ROM-specific.
 /// Writing a single byte (0x00–0x03) selects map slots 1–4.
-pub const RAM_ACTIVE_MAP_SLOT: u32 = 0x0000_0000;
+pub const RAM_ACTIVE_MAP_SLOT: u32 = 0xFFFF_FFFF;
 
 /// RAM address for exhaust flap override mode.
 ///
 /// **Placeholder** — real address is ROM-specific.
 /// Values: 0x00 = OEM, 0x01 = force open, 0x02 = force closed.
-pub const RAM_EXHAUST_FLAP_MODE: u32 = 0x0000_0000;
+pub const RAM_EXHAUST_FLAP_MODE: u32 = 0xFFFF_FFFF;
 
 /// RAM address for current ethanol content (read-only from CAN ECA).
 ///
 /// **Placeholder** — real address is ROM-specific.
 /// Value: 0–100 representing percentage.
-pub const RAM_ETHANOL_CONTENT: u32 = 0x0000_0000;
+pub const RAM_ETHANOL_CONTENT: u32 = 0xFFFF_FFFF;
 
 /// RAM address for MIL / CEL control (blink mode).
 ///
 /// **Placeholder** — real address is ROM-specific.
 /// This may not exist as a direct RAM write; CEL control might be via
 /// IOControl (0x2F) or through the menu system's custom DME code.
-pub const RAM_CEL_CONTROL: u32 = 0x0000_0000;
+pub const RAM_CEL_CONTROL: u32 = 0xFFFF_FFFF;
 
 /// RAM address for tachometer needle override.
 ///
 /// **Placeholder** — real address is ROM-specific.
 /// Value: target RPM as a 16-bit value.
-pub const RAM_TACH_OVERRIDE: u32 = 0x0000_0000;
+pub const RAM_TACH_OVERRIDE: u32 = 0xFFFF_FFFF;
 
 /// Sentinel value indicating a placeholder RAM address.
 /// All placeholder addresses use this value and MUST NOT be sent to an ECU.
-pub const PLACEHOLDER_ADDRESS: u32 = 0x0000_0000;
+pub const PLACEHOLDER_ADDRESS: u32 = 0xFFFF_FFFF;
 
 /// Returns `true` if the address is the placeholder sentinel.
 ///
 /// Callers should check this before issuing any read/write to prevent
-/// accidentally writing to address 0x00000000 (typically the reset vector
-/// or interrupt table on Bosch MG1 ECUs).
+/// accidentally operating on the placeholder address 0xFFFFFFFF.
 pub fn is_placeholder_address(addr: u32) -> bool {
     addr == PLACEHOLDER_ADDRESS
 }

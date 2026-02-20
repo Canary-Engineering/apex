@@ -70,7 +70,7 @@ pub async fn create_backup<T: Transport>(
         });
     }
 
-    let uds_addr = PFLASH_BASE + cal.start;
+    let uds_addr = PFLASH_BASE.checked_add(cal.start).ok_or_else(|| CanaryError::Internal("PFLASH address overflow".into()))?;
     let ecu_max_payload = uds.request_upload(uds_addr, cal.size).await?;
 
     // Clamp to our map's known-safe transfer size.
@@ -145,6 +145,13 @@ pub async fn restore_stock<T: Transport>(
     unlock_type: Option<apex_common::UnlockType>,
     progress: Option<&dyn ProgressCallback>,
 ) -> Result<(), CanaryError> {
+    if backup.data.is_empty() {
+        return Err(CanaryError::InvalidTuneFile {
+            reason: "backup data is empty — cannot restore an empty backup. \
+                     The backup file may have been corrupted or improperly deserialized."
+                .into(),
+        });
+    }
     let config = apex_flash::FlashConfig {
         ecu_id: backup.ecu_id.clone(),
         tune_data: backup.data.clone(),
@@ -161,6 +168,7 @@ pub async fn restore_stock<T: Transport>(
         recovery_base_dir: None,
         recovery_ecu_id: None,
         stock_backup_firmware: None,
+        xdf: None,
     };
     apex_flash::flash_ecu(uds, &config, progress).await?;
     Ok(())

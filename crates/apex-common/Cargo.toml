@@ -11,6 +11,7 @@ rust-version.workspace = true
 thiserror.workspace = true
 serde.workspace = true
 chrono.workspace = true
+tracing.workspace = true
 
 [dev-dependencies]
 serde_json.workspace = true

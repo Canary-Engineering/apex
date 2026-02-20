@@ -51,8 +51,8 @@ This document describes how the crates fit together and how data flows for flash
     apex-ffi provides C ABI / JNI exports for mobile and external consumers.
 
     All crates depend on apex-common (types, errors, progress,
-    ecu_status, unlock, preflash, adaptation, sgbm, rom_db,
-    menu, multimap, vehicle_db, antilag).
+    ecu_status, ecu_type, checksum, unlock, btld, preflash, adaptation,
+    sgbm, rom_db, menu, multimap, vehicle_db, antilag).
 
     apex-test-utils provides MockTransport and fixtures for testing.
 ```
@@ -80,7 +80,8 @@ If `FlashConfig::stock_backup_firmware` is provided, the flash pipeline parses B
 
 ### Additional flash operations
 
-- **Bootloader** (`apex_flash::bootloader`): Read, write, and CRC-validate the bootloader sector. High-risk operation -- only for bench-unlocked ECUs.
+- **Bootloader** (`apex_flash::bootloader`): Read, write, and CRC-validate the bootloader sector. Multi-tool unlock detection (`detect_unlock`) uses two independent methods: (1) marker scanning at verified offsets within the 0x100-0x1FF reserved zone (confirmed zeroed across 11 stock bootloader binaries), and (2) RSA verification routine patch detection at ~0x4900 in the code section (from BM3 `fl5777.isPatched` RE). Detects MHD+, MHD basic, BM3, 1769, erased flash, virgin ECU, and NOP'd-RSA-without-marker states. High-risk operation -- only for bench-unlocked ECUs.
+- **BTLD classification** (`apex_common::btld`): Parses DID 0xF180 bootloader version strings (e.g., `BTLD-000.001.030`), classifies against 22 known bootloader versions across Gen 1 SPC and Gen 2 Aurix, determines Security Wave (1/2/3) and unlock requirement. Boot control version thresholds detect Wave 3 (newest security).
 - **Recovery** (`apex_flash::recovery`): Session state is saved to disk during flash. If interrupted, `load_recovery_point()` returns the last known good state to resume from.
 - **Stock generation** (`apex_flash::stock`): Generate clean stock BIN files or APEX containers from ECU backup data, useful for restore-to-stock workflows.
 
@@ -261,6 +262,74 @@ Each entry maps an ECU software version (from UDS DID F189) to its `EcuType`, `E
 ## NRV2B compression
 
 MG1/MD1 ECUs (TC298/AURIX) support NRV2B-compressed flash transfers. The **apex-compress** crate implements UCL NRV2B-99 compression/decompression. The **apex-flash** pipeline automatically compresses tune data for supported ECU types before `RequestDownload`, passing compression flag `0x01` in the DataFormatIdentifier byte. Reduces transfer time by ~60-80%.
+
+---
+
+## Safety hardening
+
+The codebase has undergone 5 rounds of systematic security auditing with ~85 fixes.
+Key safety principles enforced:
+
+### No panics in library code
+
+- Zero `.unwrap()` or `.expect()` calls in non-test library code.
+- All `debug_assert!` on safety-critical invariants replaced with runtime checks.
+- FFI boundary protected by `ffi_catch!` (C ABI) and `jni_catch!` (JNI) macros
+  that catch panics before they cross language boundaries (which is UB).
+
+### Checked arithmetic everywhere on the flash path
+
+- All `PFLASH_BASE + offset` address arithmetic uses `checked_add`.
+- Write plan sizing, sector contiguity, and calibration extent computations
+  use `checked_add`/`checked_sub`/`checked_mul` with error propagation.
+- XDF table sizes, compression lengths, and container format sizes are
+  overflow-safe on both 32-bit and 64-bit targets.
+
+### UDS protocol defense-in-depth
+
+- Every UDS response is validated: correct SID, echoed sub-function,
+  echoed DID, echoed block counter, echoed address, and minimum length.
+- NRC 0x78 (ResponsePending) has a retry cap of 200.
+- NRC 0x21 (BusyRepeatRequest) retries 3× with 100ms delays and
+  correctly chains into 0x78 handling if needed.
+- Zero-seed detection short-circuits key derivation when the ECU is
+  already unlocked.
+- `ecu_reset` only resets client-side session state on success/timeout,
+  not on NRC errors.
+
+### Transport robustness
+
+- HSFZ stream desynchronization detection: any partial frame read marks
+  the connection as broken before returning an error.
+- ISO-TP reassembly bounded to 4095 bytes with a 30-second aggregate
+  deadline. Invalid DLC marks the serial stream as broken.
+- `is_connected()` fast-fail check at the top of `send_receive`/`send`.
+- TCP connect timeout of 5 seconds (not OS default ~75s).
+- FlowControl Wait frame limit of 1000.
+- AtomicBool with Acquire/Release ordering for the connected flag.
+
+### FFI safety
+
+- All 30 JNI functions wrapped in `jni_catch!` with correct return
+  defaults (−1 for error-convention functions, 0/null for handle/pointer).
+- `AdapterGuard` RAII struct ensures the UDS adapter is restored to the
+  session on all exit paths (normal, early return, panic).
+- Per-thread `LAST_ERROR` via `thread_local!` eliminates cross-thread
+  error clobbering.
+- Interior NUL bytes in strings return null with a diagnostic error.
+- Empty path/options arguments are rejected with descriptive errors.
+
+### Flash pipeline safety
+
+- Compression roundtrip verification: decompress and compare after
+  compressing, abort if mismatch.
+- Atomic recovery file writes (write-to-temp + rename).
+- Retry backoff (200ms) between TransferData write retries.
+- Option conflict detection (BoostPerGear+TorquePerGear,
+  Burble(Hard)+StartupRoar).
+- `battery_charger_recommended` for long write types.
+- Bosch10 checksum correction pointer boundary validated to ensure the
+  full 4-byte word is within the summed range.
 
 ---
 

@@ -137,11 +137,22 @@ mod write_tests {
         // RequestDownload ok.
         let max_block_len = transfer_size + 2; // SID + block counter
         mock.push_ok(&[0x74, 0x20, (max_block_len >> 8) as u8, max_block_len as u8]);
-        // TransferData blocks ok.
-        for _ in 0..total_blocks {
-            mock.push_ok(&[0x76, 0x01]);
+        // TransferData blocks ok — echo correct block counter.
+        for i in 0..total_blocks {
+            let block_counter = ((i + 1) % 256) as u8;
+            mock.push_ok(&[0x76, block_counter]);
         }
         // TransferExit ok.
+        mock.push_ok(&[0x77]);
+
+        // Read-back verification: RequestUpload + TransferData reads + TransferExit
+        mock.push_ok(&[0x75, 0x20, (max_block_len >> 8) as u8, max_block_len as u8]);
+        for i in 0..total_blocks {
+            let block_counter = ((i + 1) % 256) as u8;
+            let mut resp = vec![0x76, block_counter];
+            resp.extend(vec![0x11; transfer_size]);
+            mock.push_response(Ok(Bytes::from(resp)));
+        }
         mock.push_ok(&[0x77]);
 
         let uds = UdsClient::new(mock.clone());
@@ -150,8 +161,10 @@ mod write_tests {
             .unwrap();
 
         let reqs = mock.requests();
-        // RoutineControl + RequestDownload + blocks + TransferExit.
-        assert_eq!(reqs.len(), 1 + 1 + total_blocks + 1);
+        // RoutineControl + RequestDownload + write blocks + TransferExit +
+        // RequestUpload + read blocks + TransferExit (verification).
+        let verify_reqs = 1 + total_blocks + 1;
+        assert_eq!(reqs.len(), 1 + 1 + total_blocks + 1 + verify_reqs);
         assert_eq!(reqs[0][0], 0x31); // routine control
         assert_eq!(reqs[1][0], 0x34); // request download
 

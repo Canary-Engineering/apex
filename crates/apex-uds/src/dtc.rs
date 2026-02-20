@@ -63,6 +63,17 @@ pub enum ParseDtcError {
     InvalidFormat,
 }
 
+impl std::fmt::Display for ParseDtcError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::ResponseTooShort => write!(f, "DTC response payload too short"),
+            Self::InvalidFormat => write!(f, "unexpected DTC response format"),
+        }
+    }
+}
+
+impl std::error::Error for ParseDtcError {}
+
 /// Parse ReadDTCInformation (0x19 0x02) response into a list of DTCs.
 ///
 /// Response format: `0x59 0x02 <statusAvailabilityMask> <DTC1_high, DTC1_mid, DTC1_low, status1> ...`

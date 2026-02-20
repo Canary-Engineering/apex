@@ -586,6 +586,31 @@ pub fn validate_option(opt: &FlashOption, ctx: &TuneContext) -> Vec<FlashOptionC
 /// Validate all flash options and return any conflicts found.
 ///
 /// Returns an empty vec if all options are valid for the current tune context.
+/// Check for inter-option conflicts that are independent of tune context.
+///
+/// Returns an error if conflicting options are found.
+pub fn check_option_conflicts(options: &[FlashOption]) -> Result<(), apex_common::CanaryError> {
+    let has_boost_per_gear = options.iter().any(|o| matches!(o, FlashOption::BoostPerGear { .. }));
+    let has_torque_per_gear = options.iter().any(|o| matches!(o, FlashOption::TorquePerGear { .. }));
+    if has_boost_per_gear && has_torque_per_gear {
+        return Err(apex_common::CanaryError::OptionPatchNotImplemented {
+            option_name: "BoostPerGear and TorquePerGear cannot be used together \
+                          (both write to Maximum Clutch Torque per Gear table)"
+                .into(),
+        });
+    }
+
+    let has_hard_burble = options.iter().any(|o| matches!(o, FlashOption::Burble(cfg) if cfg.level == BurbleLevel::Hard));
+    let has_startup_roar = options.iter().any(|o| matches!(o, FlashOption::StartupRoar { .. }));
+    if has_hard_burble && has_startup_roar {
+        return Err(apex_common::CanaryError::OptionPatchNotImplemented {
+            option_name: "Burble(Hard) and StartupRoar both write to the Codeword Sound table and cannot be combined".into(),
+        });
+    }
+
+    Ok(())
+}
+
 pub fn validate_all_options(
     options: &[FlashOption],
     ctx: &TuneContext,

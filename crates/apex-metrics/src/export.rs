@@ -3,6 +3,7 @@
 //! Supports CSV (universal), a legacy log format compatible with common
 //! log analysis tools, and a native `.canarylog` binary format.
 
+use apex_common::CanaryError;
 use serde::{Deserialize, Serialize};
 
 use crate::DataSample;
@@ -49,7 +50,13 @@ impl ExportFormat {
 ///
 /// Layout: `[magic 4B][version 1B][sample_count LE u32][samples...]`
 /// Each sample: `[timestamp_ms LE u64][channel_id_len u8][channel_id][decoded_value LE f64]`
-pub fn serialize_canarylog(samples: &[DataSample]) -> Vec<u8> {
+pub fn serialize_canarylog(samples: &[DataSample]) -> Result<Vec<u8>, CanaryError> {
+    if samples.len() > u32::MAX as usize {
+        return Err(CanaryError::Internal(
+            "too many samples for canarylog format".into(),
+        ));
+    }
+
     let mut buf = Vec::new();
     buf.extend_from_slice(CANARYLOG_MAGIC);
     buf.push(CANARYLOG_VERSION);
@@ -58,12 +65,18 @@ pub fn serialize_canarylog(samples: &[DataSample]) -> Vec<u8> {
     for sample in samples {
         buf.extend_from_slice(&sample.timestamp_ms.to_le_bytes());
         let id_bytes = sample.channel_id.as_bytes();
+        if id_bytes.len() > 255 {
+            return Err(CanaryError::Internal(format!(
+                "channel_id '{}' exceeds 255 bytes",
+                sample.channel_id
+            )));
+        }
         buf.push(id_bytes.len() as u8);
         buf.extend_from_slice(id_bytes);
         buf.extend_from_slice(&sample.decoded_value.to_le_bytes());
     }
 
-    buf
+    Ok(buf)
 }
 
 #[cfg(test)]
@@ -95,7 +108,7 @@ mod tests {
 
     #[test]
     fn canarylog_header() {
-        let data = serialize_canarylog(&[]);
+        let data = serialize_canarylog(&[]).unwrap();
         assert_eq!(&data[0..4], CANARYLOG_MAGIC);
         assert_eq!(data[4], CANARYLOG_VERSION);
         assert_eq!(&data[5..9], &0u32.to_le_bytes());
@@ -110,7 +123,7 @@ mod tests {
             unit: "psi".into(),
             timestamp_ms: 100,
         }];
-        let data = serialize_canarylog(&samples);
+        let data = serialize_canarylog(&samples).unwrap();
 
         assert_eq!(&data[0..4], CANARYLOG_MAGIC);
         assert_eq!(data[4], CANARYLOG_VERSION);

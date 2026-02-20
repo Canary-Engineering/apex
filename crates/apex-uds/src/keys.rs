@@ -69,7 +69,13 @@ impl KeyDerivation for Mevd172KeyDerivation {
                 seed.len()
             )));
         }
-        let s = u32::from_be_bytes(seed.try_into().unwrap());
+        let arr: [u8; 4] = seed.try_into().map_err(|_| {
+            CanaryError::Internal(format!(
+                "security seed length mismatch: expected 4 bytes, got {}",
+                seed.len()
+            ))
+        })?;
+        let s = u32::from_be_bytes(arr);
         let key = crc32_style_key(s);
         Ok(key.to_be_bytes().to_vec())
     }
@@ -94,7 +100,13 @@ impl KeyDerivation for Mg1KeyDerivation {
                 seed.len()
             )));
         }
-        let s = u32::from_be_bytes(seed.try_into().unwrap());
+        let arr: [u8; 4] = seed.try_into().map_err(|_| {
+            CanaryError::Internal(format!(
+                "security seed length mismatch: expected 4 bytes, got {}",
+                seed.len()
+            ))
+        })?;
+        let s = u32::from_be_bytes(arr);
         let key = crc32_style_key(s);
         Ok(key.to_be_bytes().to_vec())
     }
@@ -119,7 +131,13 @@ impl KeyDerivation for Md1KeyDerivation {
                 seed.len()
             )));
         }
-        let s = u32::from_be_bytes(seed.try_into().unwrap());
+        let arr: [u8; 4] = seed.try_into().map_err(|_| {
+            CanaryError::Internal(format!(
+                "security seed length mismatch: expected 4 bytes, got {}",
+                seed.len()
+            ))
+        })?;
+        let s = u32::from_be_bytes(arr);
         let key = crc32_style_key(s);
         Ok(key.to_be_bytes().to_vec())
     }

@@ -5,6 +5,264 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.9.4] - 2026-02-20
+
+### Security Audit — 5-round comprehensive hardening (~85 fixes)
+
+A systematic multi-round security and correctness audit identified and resolved
+issues across all 12 crates. Each round consisted of parallel automated audits
+(3-4 specialist agents per round), followed by fixes, compilation verification,
+and full test suite validation. Final state: 556 tests, 0 failures, 0 warnings.
+
+#### Critical fixes
+
+- **ISO-TP sequence number wrapping** (`apex-adapter/ftdi.rs`): Replaced incorrect
+  `(seq % 15) + 1` with `(seq + 1) & 0x0F` in both send and receive paths. The old
+  formula never produced 0x00, violating ISO 15765-2 which specifies 0x0F → 0x00 wrap.
+  Would have caused NRC 0x73 on transfers exceeding 15 consecutive frames.
+- **ISO-TP first frame length guard** (`apex-adapter/isotp.rs`): Added guard rejecting
+  payloads > 4095 bytes to prevent silent overflow of the 12-bit PCI length field.
+- **ISO-TP unbounded reassembly** (`apex-adapter/ftdi.rs`): `read_isotp_pdu` now
+  validates `total_len <= 4095` and enforces a 30-second aggregate deadline on the
+  reassembly loop, preventing indefinite blocking by a malicious/malfunctioning ECU.
+- **HSFZ stream desynchronization** (`apex-adapter/enet.rs`, `wifi.rs`): Four error
+  paths in `read_frame` that consumed the length header but failed on the body now
+  mark the connection as broken before returning. Previously, subsequent reads would
+  interpret mid-frame bytes as new frame headers — potentially causing the flash layer
+  to misinterpret garbage as a successful transfer acknowledgment.
+- **JNI panic return codes** (`apex-ffi/jni_bridge.rs`): Six JNI functions that use
+  0=success/-1=error convention were returning 0 (success) on panic via `jni_catch!`.
+  Changed to `-1` so Kotlin callers correctly detect the failure. Most dangerous case:
+  `nativeApplyFlashOptions` would have told the app that calibration patches were
+  successfully applied when they weren't — leading to an ECU flash with unpatched data.
+- **Empty backup guard** (`apex-backup/lib.rs`): `restore_stock` now rejects empty
+  backup data before entering the flash pipeline.
+- **Compression roundtrip verification** (`apex-flash/lib.rs`): After NRV2B
+  compression, the data is decompressed and compared against the original. Mismatch
+  or decompression failure aborts the flash with a clear error.
+
+#### High fixes
+
+- **UDS response SID validation**: Added response service ID checks to 12 UDS
+  methods: `transfer_data_write` (0x76), `enter_session` (0x50 + sub-function echo),
+  `write_data_by_identifier` (0x6E), `read_dtc_information` (0x59),
+  `start_routine`/`stop_routine`/`request_routine_results` (0x71),
+  `request_transfer_exit` (0x77), `clear_diagnostic_information` (0x54),
+  `tester_present` (0x7E), `io_return_control` (0x6F).
+- **TransferData block counter validation**: Both `transfer_data_write` and
+  `transfer_data_read` now verify the response echoes the sent block counter.
+  Prevents silently accepting data from the wrong block during flash/backup.
+- **SecurityAccess validation**: Added sub-function echo checks for both seed
+  (resp[1] == seed_sub) and key (resp[1] == key_sub) responses. Added key response
+  SID 0x67 validation. Added zero-seed detection (ECU already unlocked — skip key
+  derivation).
+- **DID echo validation**: `read_data_by_identifier` now verifies the echoed DID
+  matches the requested DID. `write_memory` validates the echoed address.
+- **`ecu_reset` session tracking**: Now only resets `current_session` to Default on
+  success or timeout, not on NRC errors (which mean the ECU did NOT reset).
+- **NRC 0x21 (BusyRepeatRequest) retry**: `send_request` retries up to 3 times with
+  100ms delays. If the final retry returns NRC 0x78 (ResponsePending), it correctly
+  delegates to `poll_pending_response`.
+- **NRC 0x78 pending retry limit**: Added `MAX_PENDING_RETRIES = 200` to the
+  ResponsePending loop to prevent infinite waiting.
+- **Flash overflow protection**: All address arithmetic in the flash pipeline
+  (`flash_ecu`, `write_plan_for`, `detect_write_type`, `bootloader`, `backup`)
+  now uses `checked_add`/`checked_sub` instead of plain `+`/`-`. Prevents silent
+  u32 wrap in PFLASH address computation.
+- **Checksum endianness parameter**: `fix_checksums` now accepts `big_endian: bool`
+  instead of deriving it from `EcuType`, allowing correct checksum handling for
+  ECU sub-variants with different processor architectures.
+- **TC298 checksum algorithm detection**: Replaced catch-all `else { Bosch10 }` with
+  explicit match on known type bytes (`TC298_TYPE_CRC32`, `TC298_TYPE_BOSCH10`).
+  Unknown types now emit `tracing::warn!` instead of silently defaulting.
+- **Bosch10 correction pointer boundary**: Changed validation from
+  `correction_ptr >= to` to `correction_ptr + 4 > to`, ensuring the full 4-byte
+  correction word is within the summed range. Previous check allowed straddling,
+  producing an incorrect checksum that the ECU would reject.
+- **`determine_cal_start` returns Result**: Replaced `.expect()` with
+  `.ok_or_else()` — no more panics if a memory map lacks a Calibration sector.
+- **`with_cal_start` runtime bounds checks**: Replaced `debug_assert!` with runtime
+  checks returning `Option::None`. Uses `checked_add` for flash extent and validates
+  against ALL non-Calibration sectors (not just bootloader).
+- **HSFZ payload size validation**: `build_frame` now returns `Result` and rejects
+  payloads exceeding `MAX_HSFZ_LEN`, preventing silent length truncation.
+- **Atomic recovery file writes**: Recovery points now write to a `.tmp` file first,
+  then atomically rename. Corrupt recovery JSON is treated as "no recovery point"
+  with a warning, rather than blocking future flashes.
+- **Seed/key `.unwrap()` elimination**: All three `seed.try_into().unwrap()` calls
+  in key derivation replaced with `map_err` returning descriptive errors.
+- **DTC 24-bit range check**: `clear_diagnostic_information` now rejects
+  `group_of_dtc > 0xFF_FFFF`.
+- **`parse_transfer_max_block_len` guard**: Rejects `len_bytes` exceeding
+  `size_of::<usize>()`.
+
+#### Medium fixes
+
+- **FFI panic safety**: `jni_catch!` macro wraps all 30 JNI `extern "system"`
+  functions, catching panics before they cross the JNI boundary (UB).
+- **FFI adapter RAII**: `AdapterGuard` struct with `Drop` implementation
+  automatically restores the UDS adapter into the session, preventing permanent
+  adapter loss if a panic occurs between take and restore.
+- **Per-thread error storage**: `LAST_ERROR` changed from `Mutex<Option<String>>`
+  to `thread_local!` with `RefCell`, eliminating cross-thread error clobbering in
+  multi-threaded JNI environments.
+- **`to_cstring` NUL handling**: Interior NUL bytes now return `null_mut()` with
+  a diagnostic error instead of `unwrap_or_default()`.
+- **Connected flag atomics**: All three adapters (`enet`, `wifi`, `ftdi`) changed
+  `connected: bool` to `AtomicBool` for interior mutability in `send_receive(&self)`.
+  All `Ordering::Relaxed` upgraded to `Acquire`/`Release` for cross-thread visibility.
+  I/O errors now clear the connected flag. `send_receive`/`send` check
+  `is_connected()` at entry for fast-fail.
+- **TCP connect timeout**: WiFi and ENET adapters now use a 5-second connect timeout
+  instead of the OS default (~75s).
+- **FlowControl Wait limit**: ISO-TP sender rejects after 1000 FC Wait frames.
+- **HSFZ NRC 0x78 deadline**: Per-frame timeout in the reassembly loop is now
+  capped by `deadline.checked_duration_since(now)`, preventing timeout amplification.
+- **Retry backoff**: 200ms delay between TransferData write retries.
+- **Option conflict validation**: `check_option_conflicts` rejects
+  BoostPerGear+TorquePerGear (shared table) and Burble(Hard)+StartupRoar (shared
+  Codeword Sound table).
+- **`enter_session` 2-byte minimum**: Rejects 1-byte responses that lack the
+  sub-function echo.
+- **`read_memory` size=0 rejection**: Prevents sending invalid 0-byte read requests.
+- **`write_active_map_slot`/`switch_active_map` slot=0 rejection**: Prevents
+  sending invalid 0 slot to the ECU.
+- **`read_memory` length validation**: Response data length must match requested size.
+- **`write_memory` minimum response**: Rejects responses < 2 bytes.
+- **MapSwitchBase range guard**: `apply_mapswitch_base_force` rejects
+  `region_start > region_end` instead of panicking.
+- **DLC validation**: `read_can_frame` and `unpack_kdcan_frame` reject DLC=0 and
+  DLC>8. Invalid DLC returns `ConnectionLost` to mark the serial stream as broken.
+- **STmin reserved range**: ISO-TP `stmin_to_duration` treats reserved values
+  (0x80–0xF0, 0xFA–0xFF) as 127ms (ISO 15765-2 §6.5.5.5), not 0ms.
+- **Canarylog length guard**: `serialize_canarylog` validates channel_id <= 255
+  bytes and sample count <= u32::MAX before casting.
+- **DTC count cap**: `dtc_entries.len()` uses `u16::try_from().unwrap_or(u16::MAX)`
+  instead of truncating cast.
+- **APEX container overflow**: `build_apex_tune` asserts calibration data fits u32.
+  `parse_tune_apex`/`validate_tune` use u64 arithmetic for bounds checks.
+- **XDF overflow protection**: `data_size_bytes` uses `checked_mul` and ceiling
+  division `(bits + 7) / 8` for element sizes.
+- **NRV2B overflow guards**: Match-length loop uses `saturating_mul`/`saturating_add`.
+  Output-length check uses subtraction form to prevent usize wrap on 32-bit.
+- **CSV export escaping**: Channel IDs and units are escaped per RFC 4180.
+- **Trace write warnings**: Trace log write failures emit `tracing::warn!` instead
+  of being silently discarded.
+- **`BootloaderVersion::as_int()` returns Option**: Prevents u32 overflow for
+  large version components.
+- **`rpm_for_selection` saturating_mul**: Prevents u16 overflow.
+- **MD1/MD1CP002 SGBM patterns**: Added to `extract_known_ecu_pattern`.
+- **`uds_address` wrapping_add**: Made overflow behavior explicit; added
+  `checked_uds_address()` alternative.
+- **Unbounded logging cap**: `LoggingSession.samples` capped at 500K entries with
+  oldest-entry eviction.
+- **`fill_table` default arm**: Now writes exactly `bytes_per` bytes for
+  non-standard XDF element sizes.
+- **`occurrence_count` saturating_add**: Prevents u32 wrap in DTC history.
+- **`decode_raw_integer` 8-byte cap**: Prevents silent data loss for channels
+  with length > 8.
+- **Live adjust slot range**: `wrapping_add(1)` replaced with bounded check
+  defaulting to 1 for out-of-range ECU values.
+- **CommonDid DID corrections**: `SoftwareVersion` fixed 0xF195→0xF189,
+  `CalibrationId` fixed 0xF197→0xF194.
+- **`with_cal_start` full sector validation**: Now checks ALL non-Calibration
+  sectors for overlap, not just bootloader.
+- **`find_block_boundary` saturating_mul**: Prevents theoretical usize overflow.
+- **`battery_charger_recommended`**: Now returns true for StockEraseUnlock and
+  StockKeepUnlock write types.
+- **`determine_cal_start` PFLASH wrapping_add**: Made overflow behavior explicit.
+- **Disconnect error logging**: `apex_destroy_session` logs disconnect failures
+  instead of silently ignoring them.
+- **Empty string guards in JNI**: `nativeLoadXdf` and `nativeApplyFlashOptions`
+  reject empty path/options arguments with descriptive errors.
+
+#### Other
+
+- Removed unused `ProgressCallback` type alias from FFI.
+- `ParseDtcError` now implements `Display` and `Error`.
+- Placeholder RAM addresses changed from 0x00000000 to 0xFFFFFFFF.
+- Updated `docs/ADDRESS_MODEL.md` with checksum endianness documentation.
+- Added `tracing` dependency to `apex-transport` for trace write warnings.
+- Added `tracing` dependency to `apex-common` for TC298 checksum warnings.
+- Mock transport scripts updated with correct incrementing block counters
+  for both write and read operations (aligned with new UDS validation).
+- 4 new unit tests: `with_cal_start_rejects_out_of_range`,
+  `with_cal_start_rejects_bootloader_overlap`, and 2 DTC display tests.
+
+## [0.9.3] - 2026-02-20
+
+### Fixed
+
+- **Corrected bootloader marker scan offsets** based on MG Flasher v478 APK reverse engineering (11 stock bootloader binaries analyzed):
+  - Removed `0x200`, `0x3F0`, `0x400` from `MARKER_SCAN_OFFSETS` — these contain active segment descriptor table data in stock bootloaders and are NOT valid marker locations.
+  - Added `0x1E0`, `0x020`, `0x2F0` as verified-safe offsets (zeroed across all 11 stock binaries).
+  - Primary scan list is now: `0x1F0`, `0x1E0`, `0x100`, `0x020`, `0x2F0`.
+- **FFI safety (CRITICAL)**: All 32 `extern "C"` functions wrapped in `catch_unwind` to prevent panics from unwinding across the C ABI boundary (undefined behavior).
+- **FFI session aliasing (CRITICAL)**: `ApexSession` internals moved behind `Mutex<SessionInner>` to prevent undefined behavior from concurrent `&mut` access through raw pointers.
+- **JNI calibration data loss (CRITICAL)**: `nativeApplyFlashOptions` now writes modified calibration bytes back to the Java byte array via `set_byte_array_region`. Previously, patched data was silently dropped.
+- **RSA false positive risk**: RSA patch detection now requires the full 10-byte context pattern (`da 0e e9 ff` preamble + instruction) instead of the generic 6-byte pattern that could match padding/data.
+- **Marker scan false positives**: Full-sector fallback scan capped at `MG1_BOOTLOADER_BINARY_SIZE` (229 KB) to prevent scanning program code beyond the actual bootloader binary.
+- **LAST_ERROR mutex poisoning**: Both `set_error()` and `apex_get_last_error()` now recover from poisoned mutexes instead of silently dropping errors.
+- **`BootloaderVersion` ordering**: Replaced `as_int()` packing (overflow for large components) with direct tuple comparison.
+- **`calibration_sector()` fragility**: Now matches by name (`"Calibration"`) instead of first unprotected sector.
+- **Duplicate `PFLASH_BASE`**: Consolidated to single definition in `ecu_type`; `checksum` now imports it.
+
+### Added
+
+- RSA verification routine patch detection in `detect_unlock()`:
+  - Uses full 10-byte `RSA_STOCK_CONTEXT` / `RSA_PATCHED_CONTEXT` patterns (with `da 0e e9 ff` preamble).
+  - Reports `UnlockTool::ThirdParty` if RSA is patched but no tool marker is present.
+  - Annotated as Gen 2 Aurix/TriCore specific (different instruction encoding on Gen 1 MPC5777M).
+- `MG1_BOOTLOADER_BINARY_SIZE` constant (`0x37EE0` = 229,088 bytes), verified from MG Flasher stock binaries.
+- `MG1CS024_MEMORY_MAP` (28.25 MB flash extent) for B58 Gen2 sub-variant.
+- `EcuSubVariant::memory_map()` — sub-variant-aware memory map dispatch (more precise than `EcuType::memory_map()`).
+- `EcuSubVariant::Md1` for S58 ECU sub-variant identification.
+- `BootloaderInfo::classification_uncertain` flag for unknown BTLD versions.
+- KWP2000 protocol guard in `read_bootloader` / `write_bootloader` (UDS-only operations).
+- JNI wrappers for `apex_identify_bootloader` and `apex_detect_unlock`.
+- `docs/ECU_MEMORY_MAPS.md` — comprehensive memory map reference with full verification evidence.
+
+### Removed
+
+- Dead `BootloaderOp` enum (defined but never used).
+
+## [0.9.2] - 2026-02-20
+
+### Added
+
+- Bootloader identification and security wave classification (`apex-common::btld`):
+  - `BootloaderVersion`, `BootloaderInfo`, `SecurityWave` (Wave1/2/3), `Mg1Generation` (Gen1Spc/Gen2Aurix), `BtldSecurityLevel` (Low/High).
+  - `parse_btld_version()` / `parse_boot_ctrl_version()` parsers for DID 0xF180 response strings.
+  - `identify_bootloader()` entry point that classifies BTLD against a database of 22 known bootloader versions.
+  - `unlock_requirement_for_wave()` maps security wave to unlock requirement.
+  - Boot control version threshold detection for Wave 3 (Gen 1: >= v03.00.81, Gen 2: >= v04.00.03).
+- Multi-tool bootloader unlock signature detection (`apex-flash::bootloader`):
+  - `UnlockTool` enum: `MhdBasic`, `MhdPlus { version }`, `Bm3`, `Bench`, `Unlock1769`, `ThirdParty`.
+  - `UnlockDetection` struct with status, tool identification, and description.
+  - `detect_unlock()` scans verified marker zone offsets plus full-sector fallback.
+  - Detects MHD+ (with version extraction), MHD basic, BM3, 1769, erased flash, and virgin ECU states.
+- `EcuIdStrings::bootloader_info()` convenience method for direct BTLD classification from UDS identify results.
+- FFI: `apex_identify_bootloader()` and `apex_detect_unlock()` C ABI functions.
+
+### Changed
+
+- `check_unlock_status()` now uses the enhanced multi-offset, multi-tool detection (backwards compatible).
+
+## [0.9.1] - 2026-02-20
+
+### Added
+
+- Firmware-version-aware MG1 unlock tiers (`Mg1UnlockTier`: Early / Mid / Late) based on production date and i-step software version.
+- `unlock_requirement_for_firmware()` for precise MG1CS003 unlock detection (early Gen 1 B58 ECUs need no unlock at all).
+- `mg1_tier_from_istep()` and `mg1_tier_from_production_date()` helper functions for tier determination.
+- `UnlockType::can_flash_with_requirement()` and `UnlockType::needs_unlock_for_requirement()` for requirement-aware unlock checks.
+
+### Changed
+
+- `unlock_requirement(EcuType)` now documents itself as the conservative worst-case default for MG1.
+- `EcuType::Mg1` doc comment updated to reflect the three-tier unlock reality.
+- `EcuType::requires_bench_unlock()` doc updated to note it is conservative; points to `unlock_requirement_for_firmware` for precise results.
+
 ## [0.9.0] - 2026-02-19
 
 ### Added

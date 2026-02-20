@@ -258,9 +258,11 @@ fn parse_one_table(node: &roxmltree::Node, header: &XdfHeader) -> Option<XdfTabl
     let math_equation = z_axis.math_equation.clone();
     let units = z_axis.units.clone();
 
-    let element_count = row_count as u32 * col_count as u32;
-    let bytes_per_element = (element_size_bits as u32 / 8).max(1);
-    let data_size_bytes = element_count * bytes_per_element;
+    let cells = (row_count as u32).checked_mul(col_count as u32)
+        .unwrap_or(u32::MAX);
+    let element_bytes = ((element_size_bits as u32 + 7) / 8).max(1);
+    let data_size_bytes = cells.checked_mul(element_bytes)
+        .unwrap_or(u32::MAX);
 
     Some(XdfTable {
         title,

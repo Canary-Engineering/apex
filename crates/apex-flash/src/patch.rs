@@ -159,7 +159,14 @@ impl<'a> PatchResolver<'a> {
                 1 => data.push(val as u8),
                 2 => data.extend_from_slice(&val.to_be_bytes()),
                 4 => data.extend_from_slice(&(val as u32).to_be_bytes()),
-                _ => data.extend_from_slice(&val.to_be_bytes()),
+                _ => {
+                    let be = (val as u32).to_be_bytes();
+                    let start = if bytes_per <= 4 { 4 - bytes_per } else { 0 };
+                    data.extend_from_slice(&be[start..]);
+                    for _ in 4..bytes_per {
+                        data.push(0);
+                    }
+                }
             }
         }
         data
@@ -174,7 +181,15 @@ impl<'a> PatchResolver<'a> {
                 1 => vec![val as u8],
                 2 => val.to_be_bytes().to_vec(),
                 4 => (val as u32).to_be_bytes().to_vec(),
-                _ => val.to_be_bytes().to_vec(),
+                _ => {
+                    let be = (val as u32).to_be_bytes();
+                    let start = if bytes_per <= 4 { 4 - bytes_per } else { 0 };
+                    let mut d = be[start..].to_vec();
+                    for _ in 4..bytes_per {
+                        d.push(0);
+                    }
+                    d
+                }
             },
         }
     }
@@ -417,7 +432,11 @@ impl<'a> PatchResolver<'a> {
         let (normal_val, high_val, misc_val, max_val): (u16, u16, u16, u16) = match mode {
             CoolantTargetMode::Sport => (95, 100, 95, 105),
             CoolantTargetMode::Track => (85, 90, 85, 95),
-            _ => unreachable!(),
+            other => {
+                return Err(CanaryError::OptionPatchNotImplemented {
+                    option_name: format!("unsupported coolant target mode: {other:?}"),
+                });
+            }
         };
 
         let targets: &[(&str, u16)] = &[
@@ -702,7 +721,11 @@ impl<'a> PatchResolver<'a> {
                 let (base_val, p_val, d_val): (u16, u16, u16) = match mode {
                     RattleFixMode::LessRattle => (8000, 3000, 1000),
                     RattleFixMode::LessLag => (4000, 5000, 2000),
-                    _ => unreachable!(),
+                    other => {
+                        return Err(CanaryError::OptionPatchNotImplemented {
+                            option_name: format!("unsupported rattle fix mode: {other:?}"),
+                        });
+                    }
                 };
 
                 if let Some(t) = self.xdf.table_by_title("WGDC Base (Custom) (Antilag)") {
@@ -1109,7 +1132,11 @@ impl<'a> PatchResolver<'a> {
                         RevMatchMode::Eco => 1,
                         RevMatchMode::Sport => 2,
                         RevMatchMode::SportPlus => 3,
-                        _ => unreachable!(),
+                        other => {
+                            return Err(CanaryError::OptionPatchNotImplemented {
+                                option_name: format!("unsupported rev match mode: {other:?}"),
+                            });
+                        }
                     };
                     let mut data = vec![0x00u8; count * bytes_per];
                     if mode_idx < data.len() {
@@ -1477,7 +1504,8 @@ pub fn apply_options_with_xdf(
                     ),
                 }
             })? as usize;
-            let end = buf_addr + patch.data.len();
+            let end = buf_addr.checked_add(patch.data.len())
+                .ok_or_else(|| CanaryError::Internal("patch address overflow".into()))?;
             if end > cal.len() {
                 return Err(CanaryError::OptionPatchNotImplemented {
                     option_name: format!(

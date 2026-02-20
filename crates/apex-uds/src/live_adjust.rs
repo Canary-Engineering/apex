@@ -10,7 +10,7 @@
 //! All RAM addresses and IO Control DIDs are ECU/ROM-specific. The
 //! [`LiveAdjustAddressMap`] must be populated with real values from reverse
 //! engineering before any commands will succeed. Placeholder values
-//! (`0x00000000` for addresses, `0x0000` for DIDs) are detected and
+//! (`0xFFFFFFFF` for addresses, `0x0000` for DIDs) are detected and
 //! skipped with a warning.
 
 use apex_common::{
@@ -32,7 +32,7 @@ fn is_placeholder_did(did: u16) -> bool {
 /// RAM address map for live adjustment features.
 ///
 /// Addresses are ECU/ROM-specific and must be populated from RE data.
-/// Using `0x00000000` as a placeholder will cause `write_memory` to refuse
+/// Using `0xFFFFFFFF` as a placeholder will cause `write_memory` to refuse
 /// the operation.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LiveAdjustAddressMap {
@@ -51,9 +51,9 @@ pub struct LiveAdjustAddressMap {
 impl Default for LiveAdjustAddressMap {
     fn default() -> Self {
         Self {
-            active_map_slot: 0x0000_0000,
-            exhaust_flap_mode: 0x0000_0000,
-            ethanol_content: 0x0000_0000,
+            active_map_slot: 0xFFFF_FFFF,
+            exhaust_flap_mode: 0xFFFF_FFFF,
+            ethanol_content: 0xFFFF_FFFF,
             cel_control: 0x0000,
             tach_control: 0x0000,
         }
@@ -162,7 +162,12 @@ pub async fn read_live_state<T: Transport>(
 ) -> Result<LiveState, CanaryError> {
     let slot_data = uds.read_memory(addresses.active_map_slot, 1).await?;
     let slot_byte = slot_data.first().copied().unwrap_or(0);
-    let current_map_slot = slot_byte.wrapping_add(1);
+    let current_map_slot = if slot_byte < 8 {
+        slot_byte + 1
+    } else {
+        tracing::warn!("ECU returned out-of-range map slot byte: 0x{slot_byte:02X}, defaulting to 1");
+        1
+    };
 
     let flap_data = uds.read_memory(addresses.exhaust_flap_mode, 1).await?;
     let exhaust_flap_mode = selection_to_exhaust_flap(flap_data.first().copied().unwrap_or(0));
@@ -297,9 +302,9 @@ mod tests {
     #[test]
     fn address_map_defaults_to_placeholders() {
         let map = LiveAdjustAddressMap::default();
-        assert_eq!(map.active_map_slot, 0x0000_0000);
-        assert_eq!(map.exhaust_flap_mode, 0x0000_0000);
-        assert_eq!(map.ethanol_content, 0x0000_0000);
+        assert_eq!(map.active_map_slot, 0xFFFF_FFFF);
+        assert_eq!(map.exhaust_flap_mode, 0xFFFF_FFFF);
+        assert_eq!(map.ethanol_content, 0xFFFF_FFFF);
         assert_eq!(map.cel_control, 0x0000);
         assert_eq!(map.tach_control, 0x0000);
     }

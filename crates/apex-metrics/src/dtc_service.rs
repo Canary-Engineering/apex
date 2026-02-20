@@ -146,7 +146,7 @@ pub async fn read_dme_info<T: Transport>(
         .unwrap_or_default();
 
     let dtc_entries: Vec<DtcEntry> = dtcs.into_iter().map(DtcEntry::from).collect();
-    let dtc_count = dtc_entries.len() as u16;
+    let dtc_count = u16::try_from(dtc_entries.len()).unwrap_or(u16::MAX);
     let hw_part_number = ids.suggested_hw_part_number().unwrap_or_default().to_owned();
 
     Ok(DmeInfo {

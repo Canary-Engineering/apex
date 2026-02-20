@@ -306,8 +306,8 @@ fn parse_tune_apex(data: &[u8]) -> Result<TuneFile, CanaryError> {
         })?;
     let cal_size = u32::from_le_bytes([data[9], data[10], data[11], data[12]]);
     let expected_crc = u32::from_le_bytes([data[13], data[14], data[15], data[16]]);
-    let payload_start = HEADER_SIZE;
-    if data.len() < payload_start + cal_size as usize {
+    let payload_end = (HEADER_SIZE as u64) + (cal_size as u64);
+    if (data.len() as u64) < payload_end {
         return Err(CanaryError::InvalidTuneFile {
             reason: format!(
                 "APEX file truncated: need {} + {} bytes, got {}",
@@ -317,7 +317,8 @@ fn parse_tune_apex(data: &[u8]) -> Result<TuneFile, CanaryError> {
             ),
         });
     }
-    let calibration_data = data[payload_start..payload_start + cal_size as usize].to_vec();
+    let payload_end = payload_end as usize;
+    let calibration_data = data[HEADER_SIZE..payload_end].to_vec();
     let actual_crc = crc32(&calibration_data);
     if actual_crc != expected_crc {
         return Err(CanaryError::InvalidTuneFile {
@@ -395,6 +396,10 @@ pub fn parse_tune_raw(data: &[u8], engine_family: EngineFamily) -> Result<TuneFi
 /// The container wraps the calibration with a header containing magic, version,
 /// engine tag, size, and CRC-32 for integrity.
 pub fn build_apex_tune(calibration_data: &[u8], engine_family: EngineFamily) -> Vec<u8> {
+    assert!(
+        calibration_data.len() <= u32::MAX as usize,
+        "calibration data exceeds u32::MAX bytes — invalid for ECU firmware"
+    );
     let mut out = Vec::with_capacity(HEADER_SIZE + calibration_data.len());
     out.extend_from_slice(MAGIC_APEX);
     out.push(FORMAT_VERSION);
@@ -456,7 +461,8 @@ pub fn validate_tune(data: &[u8]) -> ValidationResult {
             }
             let cal_size = u32::from_le_bytes([data[9], data[10], data[11], data[12]]);
             let expected_crc = u32::from_le_bytes([data[13], data[14], data[15], data[16]]);
-            if data.len() < HEADER_SIZE + cal_size as usize {
+            let payload_end = (HEADER_SIZE as u64) + (cal_size as u64);
+            if (data.len() as u64) < payload_end {
                 errors.push(ValidationError {
                     code: ValidationErrorCode::InvalidDataSize,
                     message: format!(
@@ -466,7 +472,8 @@ pub fn validate_tune(data: &[u8]) -> ValidationResult {
                     ),
                 });
             } else {
-                let payload = &data[HEADER_SIZE..HEADER_SIZE + cal_size as usize];
+                let payload_end = payload_end as usize;
+                let payload = &data[HEADER_SIZE..payload_end];
                 let actual_crc = crc32(payload);
                 if actual_crc != expected_crc {
                     errors.push(ValidationError {

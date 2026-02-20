@@ -284,9 +284,10 @@ pub fn script_successful_flash_for_write(
     // RequestDownload positive response (0x74 + length format)
     let max_block_len = transfer_size + 2; // SID + block counter
     mock.push_ok(&[0x74, 0x20, (max_block_len >> 8) as u8, max_block_len as u8]);
-    // TransferData blocks
-    for _ in 0..total_blocks {
-        mock.push_ok(&[0x76, 0x01]);
+    // TransferData blocks — echo the correct incrementing block counter per ISO 14229
+    for i in 0..total_blocks {
+        let block_counter = ((i + 1) % 256) as u8;
+        mock.push_ok(&[0x76, block_counter]);
     }
     // RequestTransferExit
     mock.push_ok(&[0x77]);
@@ -338,9 +339,10 @@ pub fn script_successful_flash_resume_for_write(
     // RequestDownload positive response
     let max_block_len = transfer_size + 2;
     mock.push_ok(&[0x74, 0x20, (max_block_len >> 8) as u8, max_block_len as u8]);
-    // TransferData blocks
-    for _ in 0..total_blocks {
-        mock.push_ok(&[0x76, 0x01]);
+    // TransferData blocks — echo correct incrementing block counter
+    for i in 0..total_blocks {
+        let block_counter = ((i + 1) % 256) as u8;
+        mock.push_ok(&[0x76, block_counter]);
     }
     // RequestTransferExit
     mock.push_ok(&[0x77]);
@@ -450,9 +452,10 @@ pub fn script_successful_backup(mock: &MockTransport, engine_family: EngineFamil
     // RequestUpload positive response
     let max_block_len = transfer_size + 2; // SID + block counter
     mock.push_ok(&[0x75, 0x20, (max_block_len >> 8) as u8, max_block_len as u8]);
-    // TransferData blocks (read) — each returns block counter + data
-    for _ in 0..total_blocks {
-        let mut resp = vec![0x76, 0x01];
+    // TransferData blocks (read) — each returns correct block counter + data
+    for i in 0..total_blocks {
+        let block_counter = ((i + 1) % 256) as u8;
+        let mut resp = vec![0x76, block_counter];
         resp.extend(vec![0xAB; transfer_size]);
         mock.push_response(Ok(Bytes::from(resp)));
     }

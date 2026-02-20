@@ -102,8 +102,19 @@ async fn dangerous_op_happy_path_sends_expected_sequence() {
     // matching the convention in script_successful_flash.
     let max_block_len = transfer_size + 2;
     mock.push_ok(&[0x74, 0x20, (max_block_len >> 8) as u8, max_block_len as u8]);
-    for _ in 0..total_blocks {
-        mock.push_ok(&[0x76, 0x01]);
+    for i in 0..total_blocks {
+        let block_counter = ((i + 1) % 256) as u8;
+        mock.push_ok(&[0x76, block_counter]);
+    }
+    mock.push_ok(&[0x77]);
+
+    // Read-back verification: RequestUpload + TransferData reads + TransferExit
+    mock.push_ok(&[0x75, 0x20, (max_block_len >> 8) as u8, max_block_len as u8]);
+    for i in 0..total_blocks {
+        let block_counter = ((i + 1) % 256) as u8;
+        let mut resp = vec![0x76, block_counter];
+        resp.extend(vec![0x11; transfer_size]);
+        mock.push_response(Ok(bytes::Bytes::from(resp)));
     }
     mock.push_ok(&[0x77]);
 

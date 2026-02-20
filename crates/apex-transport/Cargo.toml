@@ -12,3 +12,4 @@ apex-common.workspace = true
 tokio.workspace = true
 thiserror.workspace = true
 bytes.workspace = true
+tracing.workspace = true

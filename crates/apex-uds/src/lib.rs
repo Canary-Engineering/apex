@@ -137,7 +137,7 @@ impl<T: Transport> UdsClient<T> {
     /// The raw positive response bytes, or an error.
     pub async fn send_request(&self, request: &[u8]) -> Result<Bytes, CanaryError> {
         let request_bytes = Bytes::copy_from_slice(request);
-        let response: Bytes = self
+        let mut response: Bytes = self
             .transport
             .send_receive(&request_bytes, self.timeout)
             .await?;
@@ -148,6 +148,24 @@ impl<T: Transport> UdsClient<T> {
         //
         // Most adapters (WiFi, ENET, FTDI) already handle 0x78 internally,
         // so this path is a safety net for transports that don't.
+        if response.len() >= 3
+            && response[0] == NRC_SERVICE_ID
+            && response[2] == NRC_RESPONSE_PENDING
+        {
+            return self.poll_pending_response(response[1]).await;
+        }
+
+        // Handle NRC 0x21 (BusyRepeatRequest) — retry with short delay
+        if response.len() >= 3 && response[0] == NRC_SERVICE_ID && response[2] == 0x21 {
+            for _ in 0..3 {
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                response = self.transport.send_receive(&request_bytes, self.timeout).await?;
+                if !(response.len() >= 3 && response[0] == NRC_SERVICE_ID && response[2] == 0x21) {
+                    break;
+                }
+            }
+        }
+
         if response.len() >= 3
             && response[0] == NRC_SERVICE_ID
             && response[2] == NRC_RESPONSE_PENDING
@@ -229,7 +247,19 @@ impl<T: Transport> UdsClient<T> {
             session::UDS_DIAGNOSTIC_SESSION_CONTROL,
             session.sub_function(),
         ];
-        self.send_request(&req).await?;
+        let resp = self.send_request(&req).await?;
+        if resp.len() < 2 || resp[0] != 0x50 {
+            return Err(CanaryError::Internal(format!(
+                "unexpected DiagnosticSessionControl response: expected SID 0x50, got {:02X?}",
+                resp.get(0)
+            )));
+        }
+        if resp.len() >= 2 && resp[1] != session.sub_function() {
+            return Err(CanaryError::Internal(format!(
+                "ECU entered session 0x{:02X} instead of requested 0x{:02X}",
+                resp[1], session.sub_function()
+            )));
+        }
         self.current_session = session;
         Ok(())
     }
@@ -256,15 +286,37 @@ impl<T: Transport> UdsClient<T> {
                 resp[0]
             )));
         }
+        if resp.len() >= 2 && resp[1] != seed_sub {
+            return Err(CanaryError::Internal(format!(
+                "SecurityAccess seed sub-function mismatch: expected 0x{:02X}, got 0x{:02X}",
+                seed_sub, resp[1]
+            )));
+        }
         let seed_len = key_derivation.algorithm().seed_length();
         if resp.len() < 2 + seed_len {
             return Err(CanaryError::Internal("seed length mismatch".into()));
         }
         let seed = &resp[2..2 + seed_len];
+        if seed.iter().all(|&b| b == 0) {
+            tracing::info!("Security access: ECU returned zero seed (already unlocked)");
+            return Ok(());
+        }
         let key = key_derivation.derive_key(seed)?;
         let mut req_key = vec![0x27, key_sub];
         req_key.extend(&key);
-        self.send_request(&req_key).await?;
+        let key_resp = self.send_request(&req_key).await?;
+        if key_resp.is_empty() || key_resp[0] != 0x67 {
+            return Err(CanaryError::Internal(format!(
+                "unexpected SecurityAccess key response: expected SID 0x67, got {:02X?}",
+                key_resp.get(0)
+            )));
+        }
+        if key_resp.len() >= 2 && key_resp[1] != key_sub {
+            return Err(CanaryError::Internal(format!(
+                "SecurityAccess key sub-function mismatch: expected 0x{:02X}, got 0x{:02X}",
+                key_sub, key_resp[1]
+            )));
+        }
         Ok(())
     }
 
@@ -340,7 +392,19 @@ impl<T: Transport> UdsClient<T> {
     ) -> Result<(), CanaryError> {
         let mut req = vec![transfer::TRANSFER_DATA, block_counter];
         req.extend(data);
-        self.send_request(&req).await?;
+        let resp = self.send_request(&req).await?;
+        if resp.is_empty() || resp[0] != 0x76 {
+            return Err(CanaryError::Internal(format!(
+                "unexpected TransferData response: expected SID 0x76, got {:02X?}",
+                resp.get(0)
+            )));
+        }
+        if resp.len() >= 2 && resp[1] != block_counter {
+            return Err(CanaryError::Internal(format!(
+                "TransferData block counter mismatch: sent 0x{:02X}, got 0x{:02X}",
+                block_counter, resp[1]
+            )));
+        }
         Ok(())
     }
 
@@ -360,13 +424,25 @@ impl<T: Transport> UdsClient<T> {
                 resp[0]
             )));
         }
+        if resp.len() >= 2 && resp[1] != block_counter {
+            return Err(CanaryError::Internal(format!(
+                "TransferData read block counter mismatch: sent 0x{:02X}, got 0x{:02X}",
+                block_counter, resp[1]
+            )));
+        }
         Ok(resp.slice(2..))
     }
 
     /// Request transfer exit to end download/upload.
     pub async fn request_transfer_exit(&self) -> Result<(), CanaryError> {
         let req = [transfer::REQUEST_TRANSFER_EXIT];
-        self.send_request(&req).await?;
+        let resp = self.send_request(&req).await?;
+        if resp.is_empty() || resp[0] != 0x77 {
+            return Err(CanaryError::Internal(format!(
+                "unexpected RequestTransferExit response: expected SID 0x77, got {:02X?}",
+                resp.get(0)
+            )));
+        }
         Ok(())
     }
 
@@ -382,7 +458,14 @@ impl<T: Transport> UdsClient<T> {
         req.push((routine_id >> 8) as u8);
         req.push(routine_id as u8);
         req.extend(params);
-        self.send_request(&req).await
+        let resp = self.send_request(&req).await?;
+        if resp.is_empty() || resp[0] != 0x71 {
+            return Err(CanaryError::Internal(format!(
+                "unexpected RoutineControl response: expected SID 0x71, got {:02X?}",
+                resp.get(0)
+            )));
+        }
+        Ok(resp)
     }
 
     /// Read data by identifier (0x22). Returns the raw response payload after the DID echo.
@@ -401,6 +484,15 @@ impl<T: Transport> UdsClient<T> {
                 "unexpected ReadDataByIdentifier response SID: expected 0x62, got 0x{:02X}",
                 resp[0]
             )));
+        }
+        if resp.len() >= 3 {
+            let echoed_did = ((resp[1] as u16) << 8) | (resp[2] as u16);
+            if echoed_did != did {
+                return Err(CanaryError::Internal(format!(
+                    "ReadDataByIdentifier DID mismatch: requested 0x{:04X}, got 0x{:04X}",
+                    did, echoed_did
+                )));
+            }
         }
         Ok(resp.slice(3..))
     }
@@ -426,7 +518,12 @@ impl<T: Transport> UdsClient<T> {
         req.extend(data);
         let resp = self.send_request(&req).await?;
         // ISO 14229: positive response SID = 0x2E + 0x40 = 0x6E.
-        if !resp.is_empty() && resp[0] != 0x6E {
+        if resp.is_empty() {
+            return Err(CanaryError::Internal(
+                "empty WriteDataByIdentifier response".into(),
+            ));
+        }
+        if resp[0] != 0x6E {
             return Err(CanaryError::Internal(format!(
                 "unexpected WriteDataByIdentifier response SID: expected 0x6E, got 0x{:02X}",
                 resp[0]
@@ -442,18 +539,37 @@ impl<T: Transport> UdsClient<T> {
         status_mask: u8,
     ) -> Result<Bytes, CanaryError> {
         let req = [dtc::READ_DTC_INFO, report_type.sub_function(), status_mask];
-        self.send_request(&req).await
+        let resp = self.send_request(&req).await?;
+        if resp.is_empty() || resp[0] != 0x59 {
+            return Err(CanaryError::Internal(format!(
+                "unexpected ReadDTCInformation response: expected SID 0x59, got {:02X?}",
+                resp.get(0)
+            )));
+        }
+        Ok(resp)
     }
 
     /// Clear diagnostic information (0x14). Use group 0xFFFFFF to clear all DTCs.
     pub async fn clear_diagnostic_information(&self, group_of_dtc: u32) -> Result<(), CanaryError> {
+        if group_of_dtc > 0xFF_FFFF {
+            return Err(CanaryError::Internal(format!(
+                "DTC group 0x{:08X} exceeds 24-bit range",
+                group_of_dtc
+            )));
+        }
         let req = [
             dtc::CLEAR_DTC,
             (group_of_dtc >> 16) as u8,
             (group_of_dtc >> 8) as u8,
             group_of_dtc as u8,
         ];
-        self.send_request(&req).await?;
+        let resp = self.send_request(&req).await?;
+        if resp.is_empty() || resp[0] != 0x54 {
+            return Err(CanaryError::Internal(format!(
+                "unexpected ClearDiagnosticInformation response: expected SID 0x54, got {:02X?}",
+                resp.get(0)
+            )));
+        }
         Ok(())
     }
 
@@ -464,13 +580,15 @@ impl<T: Transport> UdsClient<T> {
     ///
     /// **Warning:** After a hard reset, the transport connection may be lost.
     /// The caller should handle reconnection if needed.
-    pub async fn ecu_reset(&self, reset_type: session::ResetType) -> Result<(), CanaryError> {
+    pub async fn ecu_reset(&mut self, reset_type: session::ResetType) -> Result<(), CanaryError> {
         let req = [0x11u8, reset_type.sub_function()];
-        // Some ECUs don't respond to reset — use send-only with fallback
         match self.send_request(&req).await {
-            Ok(_) => Ok(()),
+            Ok(_) => {
+                self.current_session = session::DiagnosticSession::Default;
+                Ok(())
+            }
             Err(CanaryError::Timeout { .. }) => {
-                // Expected: ECU resets before it can respond
+                self.current_session = session::DiagnosticSession::Default;
                 Ok(())
             }
             Err(e) => Err(e),
@@ -485,7 +603,13 @@ impl<T: Transport> UdsClient<T> {
     pub async fn tester_present(&self) -> Result<(), CanaryError> {
         // 0x3E 0x00 = TesterPresent, suppressPositiveResponse = false
         let req = [0x3Eu8, 0x00];
-        self.send_request(&req).await?;
+        let resp = self.send_request(&req).await?;
+        if resp.is_empty() || resp[0] != 0x7E {
+            return Err(CanaryError::Internal(format!(
+                "unexpected TesterPresent response: expected SID 0x7E, got {:02X?}",
+                resp.get(0)
+            )));
+        }
         Ok(())
     }
 
@@ -509,6 +633,11 @@ impl<T: Transport> UdsClient<T> {
     /// `MapSwitchMethod` (from [`apex_common::multimap_capability`]). Callers
     /// should use [`switch_map`] which dispatches automatically.
     pub async fn switch_active_map(&self, slot: u8) -> Result<(), CanaryError> {
+        if slot == 0 {
+            return Err(CanaryError::Internal(
+                "map slot must be 1-based (1, 2, 3, ...)".into(),
+            ));
+        }
         self.start_routine(routine::ROUTINE_ID_SET_ACTIVE_MAP, &[slot])
             .await?;
         Ok(())
@@ -527,9 +656,14 @@ impl<T: Transport> UdsClient<T> {
     /// * `address` — 4-byte RAM address to read from.
     /// * `size` — number of bytes to read (1–255).
     pub async fn read_memory(&self, address: u32, size: u8) -> Result<Bytes, CanaryError> {
+        if size == 0 {
+            return Err(CanaryError::Internal(
+                "ReadMemoryByAddress: size must be >= 1".into(),
+            ));
+        }
         if memory::is_placeholder_address(address) {
             return Err(CanaryError::Internal(
-                "refusing to read from placeholder address 0x00000000 — real RAM address not yet discovered via RE".into(),
+                "refusing to read from placeholder address 0xFFFFFFFF — real RAM address not yet discovered via RE".into(),
             ));
         }
         let req = memory::build_read_memory_request(address, size);
@@ -545,7 +679,14 @@ impl<T: Transport> UdsClient<T> {
                 resp[0]
             )));
         }
-        Ok(resp.slice(1..))
+        let data = resp.slice(1..);
+        if data.len() != size as usize {
+            return Err(CanaryError::Internal(format!(
+                "ReadMemoryByAddress returned {} bytes, expected {}",
+                data.len(), size
+            )));
+        }
+        Ok(data)
     }
 
     /// Write bytes to an ECU RAM address via WriteMemoryByAddress (0x3D).
@@ -561,17 +702,31 @@ impl<T: Transport> UdsClient<T> {
     pub async fn write_memory(&self, address: u32, data: &[u8]) -> Result<(), CanaryError> {
         if memory::is_placeholder_address(address) {
             return Err(CanaryError::Internal(
-                "refusing to write to placeholder address 0x00000000 — real RAM address not yet discovered via RE".into(),
+                "refusing to write to placeholder address 0xFFFFFFFF — real RAM address not yet discovered via RE".into(),
             ));
         }
         let req = memory::build_write_memory_request(address, data)
             .map_err(|e| CanaryError::Internal(e.into()))?;
         let resp = self.send_request(&req).await?;
-        if !resp.is_empty() && resp[0] != 0x7D {
+        if resp.len() < 2 {
+            return Err(CanaryError::Internal(
+                "WriteMemoryByAddress response too short to validate".into(),
+            ));
+        }
+        if resp[0] != 0x7D {
             return Err(CanaryError::Internal(format!(
                 "unexpected WriteMemoryByAddress response SID: expected 0x7D, got 0x{:02X}",
                 resp[0]
             )));
+        }
+        if resp.len() >= 6 {
+            let echoed_addr = u32::from_be_bytes([resp[2], resp[3], resp[4], resp[5]]);
+            if echoed_addr != address {
+                return Err(CanaryError::Internal(format!(
+                    "WriteMemoryByAddress address mismatch: sent 0x{:08X}, echoed 0x{:08X}",
+                    address, echoed_addr
+                )));
+            }
         }
         Ok(())
     }
@@ -586,9 +741,14 @@ impl<T: Transport> UdsClient<T> {
     /// RoutineControl (0x31). Callers should use [`switch_map`] which
     /// dispatches automatically.
     ///
-    /// **Placeholder** — the RAM address is `0x00000000` and must be replaced
+    /// **Placeholder** — the RAM address is `0xFFFFFFFF` and must be replaced
     /// with the real ROM-specific address from reverse engineering.
     pub async fn write_active_map_slot(&self, slot: u8) -> Result<(), CanaryError> {
+        if slot == 0 {
+            return Err(CanaryError::Internal(
+                "map slot must be 1-based (1, 2, 3, ...)".into(),
+            ));
+        }
         self.write_memory(memory::RAM_ACTIVE_MAP_SLOT, &[slot.saturating_sub(1)]).await
     }
 
@@ -621,7 +781,7 @@ impl<T: Transport> UdsClient<T> {
 
     /// Read the current active map slot via ReadMemoryByAddress (0x23).
     ///
-    /// **Placeholder** — the RAM address is `0x00000000` and must be replaced
+    /// **Placeholder** — the RAM address is `0xFFFFFFFF` and must be replaced
     /// with the real ROM-specific address from reverse engineering.
     pub async fn read_active_map_slot(&self) -> Result<u8, CanaryError> {
         let data = self.read_memory(memory::RAM_ACTIVE_MAP_SLOT, 1).await?;
@@ -630,7 +790,7 @@ impl<T: Transport> UdsClient<T> {
 
     /// Set exhaust flap override mode via WriteMemoryByAddress (0x3D).
     ///
-    /// **Placeholder** — the RAM address is `0x00000000` and must be replaced
+    /// **Placeholder** — the RAM address is `0xFFFFFFFF` and must be replaced
     /// with the real ROM-specific address from reverse engineering.
     pub async fn write_exhaust_flap_mode(&self, mode: apex_common::ExhaustFlapMode) -> Result<(), CanaryError> {
         let byte = apex_common::exhaust_flap_to_selection(mode);
@@ -639,7 +799,7 @@ impl<T: Transport> UdsClient<T> {
 
     /// Read current ethanol content from ECU RAM.
     ///
-    /// **Placeholder** — the RAM address is `0x00000000` and must be replaced
+    /// **Placeholder** — the RAM address is `0xFFFFFFFF` and must be replaced
     /// with the real ROM-specific address from reverse engineering.
     pub async fn read_ethanol_content(&self) -> Result<u8, CanaryError> {
         let data = self.read_memory(memory::RAM_ETHANOL_CONTENT, 1).await?;
@@ -703,7 +863,13 @@ impl<T: Transport> UdsClient<T> {
     /// Return control of an actuator back to the ECU (undo IO override).
     pub async fn io_return_control(&self, did: u16) -> Result<(), CanaryError> {
         let req = io_control::build_return_control_request(did);
-        self.send_request(&req).await?;
+        let resp = self.send_request(&req).await?;
+        if resp.is_empty() || resp[0] != 0x6F {
+            return Err(CanaryError::Internal(format!(
+                "unexpected InputOutputControlByIdentifier response: expected SID 0x6F, got {:02X?}",
+                resp.get(0)
+            )));
+        }
         Ok(())
     }
 
@@ -751,7 +917,14 @@ impl<T: Transport> UdsClient<T> {
             (routine_id >> 8) as u8,
             routine_id as u8,
         ];
-        self.send_request(&req).await
+        let resp = self.send_request(&req).await?;
+        if resp.is_empty() || resp[0] != 0x71 {
+            return Err(CanaryError::Internal(format!(
+                "unexpected RoutineControl response: expected SID 0x71, got {:02X?}",
+                resp.get(0)
+            )));
+        }
+        Ok(resp)
     }
 
     /// Request routine results (0x31 0x03).
@@ -762,7 +935,14 @@ impl<T: Transport> UdsClient<T> {
             (routine_id >> 8) as u8,
             routine_id as u8,
         ];
-        self.send_request(&req).await
+        let resp = self.send_request(&req).await?;
+        if resp.is_empty() || resp[0] != 0x71 {
+            return Err(CanaryError::Internal(format!(
+                "unexpected RoutineControl response: expected SID 0x71, got {:02X?}",
+                resp.get(0)
+            )));
+        }
+        Ok(resp)
     }
 
     /// Get a reference to the underlying transport.
@@ -806,6 +986,12 @@ fn parse_transfer_max_block_len(
     let len_hi = (lfi >> 4) as usize;
     let len_lo = (lfi & 0x0F) as usize;
     let len_bytes = if len_hi != 0 { len_hi } else { len_lo };
+    if len_bytes > std::mem::size_of::<usize>() {
+        return Err(CanaryError::Internal(format!(
+            "maxNumberOfBlockLength field too large: {} bytes exceeds platform usize",
+            len_bytes
+        )));
+    }
     if len_bytes == 0 {
         return Err(CanaryError::Internal(format!(
             "invalid LengthFormatIdentifier 0x{lfi:02X} (len=0)"
@@ -1198,7 +1384,7 @@ mod tests {
     async fn ecu_reset_timeout_is_treated_as_success() {
         let mock = MockTransport::new();
         mock.push_error(CanaryError::Timeout { timeout_ms: 10 });
-        let client = UdsClient::new(mock);
+        let mut client = UdsClient::new(mock);
         client
             .ecu_reset(session::ResetType::HardReset)
             .await

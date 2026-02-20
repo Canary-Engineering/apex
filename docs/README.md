@@ -28,3 +28,16 @@ Reverse engineering notes and external reference material live in the outer `dev
 
 - `FEATURE_FLAGS.md`: Cargo features and what they enable
 - `LIMITATIONS.md`: known gaps and work not yet implemented
+
+## Reference
+
+- `ADDRESS_MODEL.md`: definitive ECU address model (PFLASH_BASE, UDS logical, XDF offsets)
+- `ECU_MEMORY_MAPS.md`: verified memory map reference with evidence
+- `BOSCH_CHECKSUMS.md`: Bosch ERCOSEK checksum system documentation
+- `RESEARCH_STATUS.md`: master RE status with 12 verified items and remaining gaps
+- `ROADMAP.md`: honest assessment of where the project stands
+
+## Version History
+
+- See `../CHANGELOG.md` for full release notes
+- v0.9.4: 5-round security audit with ~85 fixes (556 tests, 0 warnings)

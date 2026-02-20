@@ -19,6 +19,7 @@
 //! and connection monitoring during the flash operation.
 
 pub mod bootloader;
+pub use bootloader::{full_unlock_assessment, FullUnlockAssessment};
 pub mod checksum_fix;
 #[cfg(feature = "dangerous-unlock-ops")]
 #[path = "restricted.rs"]
@@ -98,6 +99,9 @@ pub struct FlashConfig {
     /// This is a critical safety check for MG1/MD1 ECUs where multiple
     /// processor variants exist (MG1CS003 vs MG1CS024 vs MG1CS201).
     pub stock_backup_firmware: Option<Vec<u8>>,
+    /// Optional XDF ROM for table-based option patching.
+    /// Required when `options` is non-empty.
+    pub xdf: Option<std::sync::Arc<apex_xdf::XdfRom>>,
 }
 
 /// Result of a completed flash operation.
@@ -178,6 +182,7 @@ fn make_recovery_ecu_id(config: &FlashConfig) -> String {
 
 fn update_recovery_point(
     config: &FlashConfig,
+    session_id: &str,
     phase: session::FlashPhase,
     last_written_block: u32,
     total_blocks: u32,
@@ -192,7 +197,7 @@ fn update_recovery_point(
         .map_err(|e| CanaryError::Internal(format!("system clock error: {e}")))?;
     let now = format!("{}", ts.as_secs());
     let state = session::FlashSessionState {
-        session_id: format!("flash-{}", ts.as_millis()),
+        session_id: session_id.to_owned(),
         ecu_id,
         phase,
         last_written_block,
@@ -221,14 +226,22 @@ pub fn detect_write_type(tune_data_len: usize, memory_map: &EcuMemoryMap) -> Opt
     }
 
     if let Some(program) = memory_map.program_sector() {
-        let long_size = (cal.size + program.size) as usize;
+        let long_size = cal.size.checked_add(program.size)? as usize;
         if tune_data_len == long_size {
             return Some(WriteType::Long);
         }
     }
 
-    let full_size = memory_map.flash_size as usize;
-    if tune_data_len == full_size {
+    // Full write covers everything from calibration start to end of flash,
+    // excluding the protected bootloader sector.
+    let flash_end = memory_map.flash_start.checked_add(memory_map.flash_size)?;
+    let full_writable = flash_end.checked_sub(cal.start)? as usize;
+    if tune_data_len == full_writable {
+        return Some(WriteType::Full);
+    }
+    // Also accept data sized to the entire flash (legacy format) —
+    // the bootloader portion will be stripped during write.
+    if tune_data_len == memory_map.flash_size as usize && tune_data_len != full_writable {
         return Some(WriteType::Full);
     }
 
@@ -240,7 +253,10 @@ pub fn detect_write_type(tune_data_len: usize, memory_map: &EcuMemoryMap) -> Opt
 /// Full and Long writes take significantly longer and risk voltage drop.
 /// Map writes are short enough to be safe without a charger.
 pub fn battery_charger_recommended(write_type: WriteType) -> bool {
-    matches!(write_type, WriteType::Full | WriteType::Long)
+    matches!(
+        write_type,
+        WriteType::Full | WriteType::Long | WriteType::StockEraseUnlock | WriteType::StockKeepUnlock
+    )
 }
 
 /// Generate pre-flash warnings for the user based on write type.
@@ -291,19 +307,26 @@ fn write_plan_for(map: &EcuMemoryMap, write_type: WriteType) -> Result<WritePlan
         }),
         WriteType::Full | WriteType::Long => {
             if let Some(program) = map.program_sector() {
-                if program.start != cal.start + cal.size {
+                let expected_program_start = cal.start.checked_add(cal.size)
+                    .ok_or_else(|| CanaryError::Internal("calibration extent overflow in write plan".into()))?;
+                if program.start != expected_program_start {
                     return Err(CanaryError::Internal(
                         "calibration/program sectors are not contiguous for full write"
                             .into(),
                     ));
                 }
+                let combined_size = cal.size.checked_add(program.size)
+                    .ok_or_else(|| CanaryError::Internal("write plan size overflow".into()))?;
                 Ok(WritePlan {
                     start: cal.start,
-                    size: cal.size + program.size,
-                    expected_len: (cal.size + program.size) as usize,
+                    size: combined_size,
+                    expected_len: combined_size as usize,
                 })
             } else {
-                let full_size = map.flash_start + map.flash_size - cal.start;
+                let flash_end = map.flash_start.checked_add(map.flash_size)
+                    .ok_or_else(|| CanaryError::Internal("flash extent overflow".into()))?;
+                let full_size = flash_end.checked_sub(cal.start)
+                    .ok_or_else(|| CanaryError::Internal("cal_start exceeds flash extent".into()))?;
                 Ok(WritePlan {
                     start: cal.start,
                     size: full_size,
@@ -365,6 +388,13 @@ pub async fn flash_ecu<T: Transport>(
     }
 
     let start = Instant::now();
+    let session_id = format!(
+        "flash-{}",
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis()
+    );
     let mut warnings = Vec::new();
 
     let mut ecu_type = EcuType::from_engine_family(config.ecu_id.engine_family);
@@ -421,14 +451,45 @@ pub async fn flash_ecu<T: Transport>(
     }
 
     if config.tune_data.len() != plan.expected_len {
-        return Err(CanaryError::InvalidTuneFile {
-            reason: format!(
-                "tune size {} does not match expected size {} for {:?}",
-                config.tune_data.len(),
-                plan.expected_len,
-                config.write_type
-            ),
-        });
+        // For Full writes where the data includes the bootloader region (legacy
+        // format sized to flash_size), strip the leading bootloader portion so
+        // the data aligns with the writable region starting at cal.start.
+        if config.write_type == WriteType::Full
+            && config.tune_data.len() == map.flash_size as usize
+            && config.tune_data.len() > plan.expected_len
+        {
+            let offset = (plan.start - map.flash_start) as usize;
+            if offset <= config.tune_data.len()
+                && config.tune_data.len() - offset >= plan.expected_len
+            {
+                tracing::info!(
+                    "Legacy full-flash file detected: trimming bootloader region \
+                     (offset 0x{offset:X}, keeping {} bytes)",
+                    plan.expected_len
+                );
+                // tune_data is cloned later; we modify config interpretation
+                // by adjusting the plan expectation check — actual trimming
+                // happens below when we clone tune_data.
+            } else {
+                return Err(CanaryError::InvalidTuneFile {
+                    reason: format!(
+                        "tune size {} does not match expected size {} for {:?}",
+                        config.tune_data.len(),
+                        plan.expected_len,
+                        config.write_type
+                    ),
+                });
+            }
+        } else {
+            return Err(CanaryError::InvalidTuneFile {
+                reason: format!(
+                    "tune size {} does not match expected size {} for {:?}",
+                    config.tune_data.len(),
+                    plan.expected_len,
+                    config.write_type
+                ),
+            });
+        }
     }
 
     if let Some(conditions) = &config.preflash_conditions {
@@ -479,12 +540,51 @@ pub async fn flash_ecu<T: Transport>(
     // Options patch the calibration buffer in memory and don't need an ECU
     // session, so we can compute the checksum early to compare with any
     // existing recovery point.
-    let mut tune_data = config.tune_data.clone();
-    if !config.options.is_empty() {
-        patch::apply_options(&mut tune_data, &config.options, &config.ecu_id)?;
-    }
     let cal_start = map.calibration_sector().map(|s| s.start).unwrap_or(0);
-    checksum_fix::fix_checksums(&mut tune_data, ecu_type, cal_start);
+    // For Full writes where the file includes the bootloader (legacy format),
+    // extract only the writable region.
+    let mut tune_data = if config.write_type == WriteType::Full
+        && config.tune_data.len() != plan.expected_len
+        && config.tune_data.len() == map.flash_size as usize
+    {
+        let offset = (plan.start - map.flash_start) as usize;
+        config.tune_data[offset..offset + plan.expected_len].to_vec()
+    } else {
+        config.tune_data.clone()
+    };
+    if !config.options.is_empty() {
+        options::check_option_conflicts(&config.options)?;
+        match &config.xdf {
+            Some(xdf) => {
+                patch::apply_options_with_xdf(
+                    &mut tune_data,
+                    &config.options,
+                    &config.ecu_id,
+                    xdf,
+                    cal_start,
+                )?;
+            }
+            None => {
+                return Err(CanaryError::OptionPatchNotImplemented {
+                    option_name: "XDF required: set FlashConfig.xdf when options are provided"
+                        .into(),
+                });
+            }
+        }
+    }
+    // Determine checksum endianness from ECU type.
+    // MD1 is always big-endian (TC387 TriCore with BE checksum layout).
+    // MG1 is usually little-endian (TC298 TriCore), but MG1CS003 on MPC5777M
+    // (PowerPC) is big-endian. To handle this, SGBM sub-variant detection
+    // is needed: if EcuSubVariant::from_sgbm_id() returns Mg1cs003 and
+    // processor() returns Mpc5777m, set big_endian = true.
+    // TODO: Implement SGBM-based endianness detection for MG1CS003/MPC5777M.
+    let checksum_big_endian = matches!(ecu_type, EcuType::Md1);
+    let checksums_fixed = checksum_fix::fix_checksums(&mut tune_data, checksum_big_endian, cal_start);
+    tracing::info!("Checksum correction: {} checksums fixed", checksums_fixed);
+    if checksums_fixed == 0 {
+        tracing::warn!("No checksums were corrected — tune data may have invalid checksums");
+    }
     let expected_checksum = apex_tune_format::crc32(&tune_data);
 
     // Compress tune data if the ECU type supports compressed transfers.
@@ -492,13 +592,27 @@ pub async fn flash_ecu<T: Transport>(
     let (flash_data, compressed) = if ecu_type.supports_compressed_transfer() {
         match apex_compress::compress(&tune_data) {
             Ok(compressed_data) => {
-                tracing::info!(
-                    "Compressed {} -> {} bytes ({:.0}%)",
-                    tune_data.len(),
-                    compressed_data.len(),
-                    (compressed_data.len() as f64 / tune_data.len() as f64) * 100.0
-                );
-                (compressed_data, true)
+                match apex_compress::decompress(&compressed_data, tune_data.len()) {
+                    Ok(decompressed) if decompressed == tune_data => {
+                        tracing::info!(
+                            "Compressed {} -> {} bytes ({:.0}%)",
+                            tune_data.len(),
+                            compressed_data.len(),
+                            (compressed_data.len() as f64 / tune_data.len() as f64) * 100.0
+                        );
+                        (compressed_data, true)
+                    }
+                    Ok(_) => {
+                        return Err(CanaryError::Internal(
+                            "compression roundtrip verification failed: decompressed data differs from original".into(),
+                        ));
+                    }
+                    Err(e) => {
+                        return Err(CanaryError::Internal(
+                            format!("compression roundtrip verification failed: decompression error: {e}"),
+                        ));
+                    }
+                }
             }
             Err(e) => {
                 tracing::warn!("Compression failed, using uncompressed transfer: {e}");
@@ -543,7 +657,7 @@ pub async fn flash_ecu<T: Transport>(
             0,
             "Saving Recovery Point",
         );
-        update_recovery_point(config, session::FlashPhase::Setup, 0, 0, expected_checksum)?;
+        update_recovery_point(config, &session_id, session::FlashPhase::Setup, 0, 0, expected_checksum)?;
     }
 
     emit_progress(
@@ -606,13 +720,16 @@ pub async fn flash_ecu<T: Transport>(
     if map.erase_required && !skip_erase {
         update_recovery_point(
             config,
+            &session_id,
             session::FlashPhase::Erasing,
             0,
             0,
             expected_checksum,
         )?;
         emit_progress(progress, ProgressPhase::Erasing, 0, 0, "Flashing the ECU.");
-        let uds_erase_addr = PFLASH_BASE + plan.start;
+        let uds_erase_addr = PFLASH_BASE
+            .checked_add(plan.start)
+            .ok_or_else(|| CanaryError::Internal("erase address overflow".into()))?;
         let erase_params = vec![
             (uds_erase_addr >> 24) as u8,
             (uds_erase_addr >> 16) as u8,
@@ -637,7 +754,9 @@ pub async fn flash_ecu<T: Transport>(
 
     // -- Phase 5: Request download --
     emit_progress(progress, ProgressPhase::Writing, 0, 0, "Flashing the ECU.");
-    let uds_download_addr = PFLASH_BASE + plan.start;
+    let uds_download_addr = PFLASH_BASE
+        .checked_add(plan.start)
+        .ok_or_else(|| CanaryError::Internal("download address overflow".into()))?;
     let ecu_max_payload = uds
         .request_download(uds_download_addr, flash_data.len() as u32, if compressed { 0x01 } else { 0x00 })
         .await?;
@@ -653,11 +772,15 @@ pub async fn flash_ecu<T: Transport>(
     }
     let data = &flash_data[..];
     let total_blocks = data.len().div_ceil(transfer_size);
+    let total_blocks_u32: u32 = total_blocks.try_into().map_err(|_| {
+        CanaryError::Internal(format!("block count {} exceeds u32 range", total_blocks))
+    })?;
     update_recovery_point(
         config,
+        &session_id,
         session::FlashPhase::Writing,
         0,
-        total_blocks as u32,
+        total_blocks_u32,
         expected_checksum,
     )?;
 
@@ -667,7 +790,7 @@ pub async fn flash_ecu<T: Transport>(
             progress,
             ProgressPhase::Writing,
             i as u32,
-            total_blocks as u32,
+            total_blocks_u32,
             &format!("Writing block {}/{}", i + 1, total_blocks),
         );
 
@@ -687,6 +810,7 @@ pub async fn flash_ecu<T: Transport>(
                         total_blocks,
                         attempts
                     ));
+                    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
                 }
                 Err(e) => {
                     return Err(CanaryError::FlashInterrupted {
@@ -712,9 +836,10 @@ pub async fn flash_ecu<T: Transport>(
         if i % 16 == 0 || i + 1 == total_blocks {
             update_recovery_point(
                 config,
+                &session_id,
                 session::FlashPhase::Writing,
                 i as u32 + 1,
-                total_blocks as u32,
+                total_blocks_u32,
                 expected_checksum,
             )?;
         }
@@ -733,7 +858,9 @@ pub async fn flash_ecu<T: Transport>(
             "Verifying written data (readback)...",
         );
 
-        let uds_verify_addr = PFLASH_BASE + plan.start;
+        let uds_verify_addr = PFLASH_BASE
+            .checked_add(plan.start)
+            .ok_or_else(|| CanaryError::Internal("verify address overflow".into()))?;
         let ecu_max_payload = uds.request_upload(uds_verify_addr, plan.size).await?;
 
         // For progress estimation, use the ECU-provided max upload payload length as a hint.
@@ -813,8 +940,8 @@ pub async fn flash_ecu<T: Transport>(
     emit_progress(
         progress,
         ProgressPhase::Complete,
-        total_blocks as u32,
-        total_blocks as u32,
+        total_blocks_u32,
+        total_blocks_u32,
         "SUCCESS! Turn off ignition and wait 30 seconds.",
     );
 
@@ -934,6 +1061,7 @@ mod tests {
             recovery_base_dir: None,
             recovery_ecu_id: None,
             stock_backup_firmware: None,
+            xdf: None,
         };
         let err = flash_ecu(&mut uds, &config, None).await.unwrap_err();
         let msg = err.to_string();
@@ -960,6 +1088,7 @@ mod tests {
             recovery_base_dir: None,
             recovery_ecu_id: None,
             stock_backup_firmware: None,
+            xdf: None,
         };
         let err = flash_ecu(&mut uds, &config, None).await.unwrap_err();
         let msg = err.to_string();
@@ -989,6 +1118,7 @@ mod tests {
             recovery_base_dir: None,
             recovery_ecu_id: None,
             stock_backup_firmware: None,
+            xdf: None,
         };
         let err = flash_ecu(&mut uds, &config, None).await.unwrap_err();
         let msg = err.to_string();
@@ -1022,6 +1152,7 @@ mod tests {
             recovery_base_dir: None,
             recovery_ecu_id: None,
             stock_backup_firmware: None,
+            xdf: None,
         };
         let result = flash_ecu(&mut uds, &config, Some(&cb)).await.unwrap();
         assert!(result.success);
@@ -1071,6 +1202,7 @@ mod tests {
             recovery_base_dir: None,
             recovery_ecu_id: None,
             stock_backup_firmware: None,
+            xdf: None,
         };
         let result = flash_ecu(&mut uds, &config, None).await.unwrap();
         assert!(result.success);
@@ -1099,6 +1231,7 @@ mod tests {
             recovery_base_dir: None,
             recovery_ecu_id: None,
             stock_backup_firmware: None,
+            xdf: None,
         };
         let result = flash_ecu(&mut uds, &config, None).await.unwrap();
         assert!(result.success);
@@ -1127,6 +1260,7 @@ mod tests {
             recovery_base_dir: None,
             recovery_ecu_id: None,
             stock_backup_firmware: None,
+            xdf: None,
         };
         let result = flash_ecu(&mut uds, &config, None).await.unwrap();
         assert!(result.success);
@@ -1178,6 +1312,7 @@ mod tests {
             recovery_base_dir: Some(tmp.path().to_path_buf()),
             recovery_ecu_id: Some("resume-test-ecu".into()),
             stock_backup_firmware: None,
+            xdf: None,
         };
 
         let result = flash_ecu(&mut uds, &config, None).await.unwrap();
@@ -1259,6 +1394,7 @@ mod tests {
             recovery_base_dir: Some(tmp.path().to_path_buf()),
             recovery_ecu_id: Some("checksum-test-ecu".into()),
             stock_backup_firmware: None,
+            xdf: None,
         };
 
         let result = flash_ecu(&mut uds, &config, None).await.unwrap();
@@ -1295,6 +1431,7 @@ mod tests {
             recovery_base_dir: None,
             recovery_ecu_id: None,
             stock_backup_firmware: None,
+            xdf: None,
         };
         // Options are applied AFTER session+security, so we need to get past those
         let err = flash_ecu(&mut uds, &config, None).await.unwrap_err();
@@ -1331,6 +1468,7 @@ mod tests {
             recovery_base_dir: None,
             recovery_ecu_id: None,
             stock_backup_firmware: None,
+            xdf: None,
         };
         let err = flash_ecu(&mut uds, &config, None).await.unwrap_err();
         let msg = err.to_string();
@@ -1490,8 +1628,12 @@ mod tests {
     fn charger_not_recommended_for_map_writes() {
         assert!(!battery_charger_recommended(WriteType::Map));
         assert!(!battery_charger_recommended(WriteType::StockMap));
-        assert!(!battery_charger_recommended(WriteType::StockEraseUnlock));
-        assert!(!battery_charger_recommended(WriteType::StockKeepUnlock));
+    }
+
+    #[test]
+    fn charger_recommended_for_stock_unlock_writes() {
+        assert!(battery_charger_recommended(WriteType::StockEraseUnlock));
+        assert!(battery_charger_recommended(WriteType::StockKeepUnlock));
     }
 
     // -- pre_flash_warnings tests -----------------------------------------------
@@ -1530,14 +1672,14 @@ mod tests {
     #[test]
     fn pre_flash_warnings_stock_erase_unlock() {
         let w = pre_flash_warnings(WriteType::StockEraseUnlock);
-        assert!(!w.charger_recommended);
+        assert!(w.charger_recommended);
         assert_eq!(w.estimated_duration, "5-15 minutes");
     }
 
     #[test]
     fn pre_flash_warnings_stock_keep_unlock() {
         let w = pre_flash_warnings(WriteType::StockKeepUnlock);
-        assert!(!w.charger_recommended);
+        assert!(w.charger_recommended);
         assert_eq!(w.estimated_duration, "5-15 minutes");
     }
 

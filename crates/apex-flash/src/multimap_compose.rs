@@ -43,7 +43,8 @@ pub fn validate_slots(config: &MultiMapComposeConfig) -> Result<(), CanaryError>
         .calibration_sector()
         .ok_or_else(|| CanaryError::Internal("no calibration sector in memory map".into()))?;
 
-    let total_required = slot_size * config.slot_data.len();
+    let total_required = slot_size.checked_mul(config.slot_data.len())
+        .ok_or_else(|| CanaryError::Internal("multimap size overflow".into()))?;
     if total_required > cal.size as usize {
         return Err(CanaryError::FlashWriteRejected {
             reason: format!(

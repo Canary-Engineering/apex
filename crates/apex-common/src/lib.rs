@@ -22,6 +22,7 @@
 
 pub mod adaptation;
 pub mod antilag;
+pub mod btld;
 pub mod checksum;
 pub mod ecu;
 pub mod ecu_status;
@@ -41,7 +42,7 @@ pub use ecu::{EcuId, EngineFamily, Platform, RomInfo};
 pub use ecu_status::EcuStatus;
 pub use ecu_type::{
     CalStartInfo, CalStartSource, DiagProtocol, EcuMemoryMap, EcuSubVariant, EcuType,
-    MemorySector, OwnedEcuMemoryMap, determine_cal_start,
+    MG1CS024_MEMORY_MAP, MemorySector, OwnedEcuMemoryMap, PFLASH_BASE, determine_cal_start,
 };
 pub use error::CanaryError;
 pub use sgbm::{
@@ -62,7 +63,15 @@ pub use preflash::{
 };
 pub use progress::{ProgressCallback, ProgressEvent, ProgressPhase};
 pub use rom_db::{lookup as rom_lookup, RomDefinition, RomKey};
-pub use unlock::{unlock_requirement, UnlockMethod, UnlockRequirement, UnlockType};
+pub use btld::{
+    generation_from_hw_id, identify_bootloader, parse_boot_ctrl_version, parse_btld_version,
+    unlock_requirement_for_wave, BootloaderInfo, BootloaderVersion, BtldSecurityLevel,
+    Mg1Generation, SecurityWave, KNOWN_GEN1_HW_IDS, KNOWN_GEN2_HW_IDS,
+};
+pub use unlock::{
+    mg1_tier_from_istep, mg1_tier_from_production_date, unlock_requirement,
+    unlock_requirement_for_firmware, Mg1UnlockTier, UnlockMethod, UnlockRequirement, UnlockType,
+};
 pub use antilag::{antilag_activation, AntilagActivation};
 pub use vehicle_db::{
     is_chassis_supported, supported_vehicles, vehicles_for_engine, ChassisGeneration, VehicleEntry,
@@ -73,6 +82,6 @@ pub use checksum::{
     sum16_le, sum32_be, sum32_le, verify_bosch10_be, verify_bosch10_le, ChecksumAlgorithm,
     ChecksumRecord, ChecksumResult, ErcosekAnalysis, FirmwareSegment, SegmentHeader,
     Tc298Analysis, Tc298ChecksumRecord, COMMON_CHECKSUM_MASK, ERCOSEK_SENTINEL, FLAGS_BOOTLOADER,
-    FLAGS_CALIBRATION, FLAGS_PROGRAM, PFLASH_BASE, SEGMENT_DELIM_A, SEGMENT_DELIM_B,
+    FLAGS_CALIBRATION, FLAGS_PROGRAM, SEGMENT_DELIM_A, SEGMENT_DELIM_B,
     SENTINEL_FEEDAFFE, SENTINEL_TC298_MARKER, TC298_TYPE_BOSCH10, TC298_TYPE_CRC32,
 };

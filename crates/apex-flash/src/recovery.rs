@@ -55,8 +55,11 @@ pub fn save_recovery_point(
     };
     let json = serde_json::to_string_pretty(&point)
         .map_err(|e| CanaryError::Internal(format!("Failed to serialize recovery point: {e}")))?;
-    std::fs::write(&path, json)
-        .map_err(|e| CanaryError::Internal(format!("Failed to write recovery point: {e}")))?;
+    let tmp_path = path.with_extension("tmp");
+    std::fs::write(&tmp_path, &json)
+        .map_err(|e| CanaryError::Internal(format!("Failed to write recovery temp file: {e}")))?;
+    std::fs::rename(&tmp_path, &path)
+        .map_err(|e| CanaryError::Internal(format!("Failed to rename recovery file: {e}")))?;
 
     Ok(path)
 }
@@ -70,11 +73,15 @@ pub fn load_recovery_point(
     if !path.exists() {
         return Ok(None);
     }
-    let json = std::fs::read_to_string(&path)
+    let content = std::fs::read_to_string(&path)
         .map_err(|e| CanaryError::Internal(format!("Failed to read recovery point: {e}")))?;
-    let point: RecoveryPoint = serde_json::from_str(&json)
-        .map_err(|e| CanaryError::Internal(format!("Failed to parse recovery point: {e}")))?;
-    Ok(Some(point))
+    match serde_json::from_str(&content) {
+        Ok(point) => Ok(Some(point)),
+        Err(e) => {
+            tracing::warn!("Recovery file corrupt, ignoring: {e}");
+            Ok(None)
+        }
+    }
 }
 
 /// Delete a recovery point after a successful flash.

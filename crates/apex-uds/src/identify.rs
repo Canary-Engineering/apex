@@ -48,6 +48,16 @@ impl EcuIdStrings {
     pub fn suggested_sw_version(&self) -> Option<&str> {
         self.sw_version.as_deref()
     }
+
+    /// Parse the boot software ID (DID 0xF180) into a [`BootloaderInfo`]
+    /// for security wave classification and unlock requirement detection.
+    ///
+    /// Returns `None` if `boot_sw_id` was not read.
+    pub fn bootloader_info(&self) -> Option<apex_common::BootloaderInfo> {
+        self.boot_sw_id
+            .as_deref()
+            .map(apex_common::identify_bootloader)
+    }
 }
 
 fn is_plausible_vin(vin: &[u8]) -> bool {

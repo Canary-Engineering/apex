@@ -1,7 +1,7 @@
 # ECU Address Model — Definitive Reference
 
-**Status:** Verified via cross-validation of MHD v5.18.0, Bootmod3 v3.1.1, and firmware binary analysis.
-**Updated:** 2026-02-18 — All three address translation bugs fixed in this session.
+**Status:** Verified via cross-validation of MHD v5.18.0, Bootmod3 v3.1.1, MG Flasher v478 (11 stock bootloaders), and firmware binary analysis.
+**Updated:** 2026-02-20 — Added bootloader sector verification from MG Flasher APK RE.
 
 ---
 
@@ -221,7 +221,41 @@ BMW uses the Bosch ERCOSEK self-describing checksum system.
 
 ---
 
-## 8. Safety Invariants
+## 8. Bootloader Sector (Verified)
+
+The actual bootloader binary is significantly smaller than the "Bootloader"
+sector defined in `EcuMemoryMap`. The memory map sector represents the
+entire **protected region** (bootloader + program code) up to `cal_start`.
+
+### 8.1 MG1/MD1 Bootloader Binary
+
+Verified from 11 MG Flasher v478 stock bootloader binaries:
+
+| Property | Value |
+|----------|-------|
+| Binary size | 229,088 bytes (`0x37EE0`) |
+| Marker zone | `0x100-0x1FF` (256 bytes, zeroed in all stock) |
+| Segment table | `0x200-0x2EF` (active data, varies per version) |
+| RSA verify routine | `~0x4900` (code section) |
+| All internal PFlash refs | `0x80xxxxxx` (confirms PFLASH_BASE) |
+
+### 8.2 Protected Region vs Bootloader Binary
+
+| ECU Type | Memory map "Bootloader" | Actual bootloader binary |
+|----------|------------------------|------------------------|
+| MG1 | `0x130000` (1.19 MB) | `0x37EE0` (224 KB) |
+| MD1 | `0x160000` (1.38 MB) | ~224 KB (assumed same) |
+| MEVD17.2 | `0x090000` (576 KB) | unknown |
+| MSD80 | `0x080000` (512 KB) | unknown |
+
+For calibration-only flashing, the memory map boundaries are correct.
+For bootloader read/write ops, use `MG1_BOOTLOADER_BINARY_SIZE`.
+
+See `docs/ECU_MEMORY_MAPS.md` for the full verified reference.
+
+---
+
+## 9. Safety Invariants
 
 1. **Never send offsets without PFLASH_BASE.** The ECU bootloader expects
    addresses in the `0x80xxxxxx` range. Sending raw offsets may hit a
@@ -234,9 +268,14 @@ BMW uses the Bosch ERCOSEK self-describing checksum system.
 3. **Never assume cal_size is constant.** The calibration region size
    equals `flash_end - cal_start`, which varies per ROM.
 
-4. **Never write to the bootloader region.** The bootloader is identical
-   across ROM versions and must not be modified.
+4. **Never write to the bootloader region during calibration flash.**
+   The bootloader must not be modified by normal flash operations.
+   Bootloader patching is a separate, feature-gated operation.
 
 5. **Always verify ECU sub-variant.** An MG1CS003 (MPC5777M) has a
    different flash architecture than MG1CS024 (TC298). Using the wrong
    memory map will brick the ECU.
+
+6. **Never scan bootloader offsets 0x200+ for unlock markers.** These
+   contain active segment descriptor data in stock bootloaders. Only
+   offsets within 0x100-0x1FF are valid marker locations.

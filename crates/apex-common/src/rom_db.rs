@@ -10,8 +10,8 @@
 //! backup/flash sizing.
 
 use crate::ecu_type::{
-    EcuMemoryMap, MD1_MEMORY_MAP, MEVD172_MEMORY_MAP, MG1_MEMORY_MAP,
-    MSD80_MEMORY_MAP, MSD81_MEMORY_MAP, MemorySector,
+    EcuMemoryMap, MD1_MEMORY_MAP, MEVD172_MEMORY_MAP, MG1CS024_MEMORY_MAP, MG1_MEMORY_MAP,
+    MSD80_MEMORY_MAP, MSD81_MEMORY_MAP,
 };
 use crate::{EcuId, EcuType, EngineFamily};
 
@@ -20,22 +20,6 @@ use crate::{EcuId, EcuType, EngineFamily};
 /// XDF-verified ROMs use this because the exact HW part number per SW version
 /// can only be determined by reading DID F187 from a real ECU.
 const MATCH_ANY: &str = "MATCH_ANY";
-
-/// MG1CS024 memory map (B58 Gen2 / TC298).
-///
-/// Larger flash extent than MG1CS003: 28.25 MB vs 9.06 MB.
-/// MHD table: 4+ ROMs, flash_end = 0x1C40000, cal_start range 0x0A0000-0x0E0000.
-const MG1CS024_MEMORY_MAP: EcuMemoryMap = EcuMemoryMap {
-    flash_start: 0x00_0000,
-    flash_size: 0x1C4_0000,
-    block_size: 0x4000,
-    transfer_size: 0x400,
-    erase_required: true,
-    sectors: &[
-        MemorySector { name: "Bootloader", start: 0x00_0000, size: 0x0A_0000, protected: true },
-        MemorySector { name: "Calibration", start: 0x0A_0000, size: 0x1BA_0000, protected: false },
-    ],
-};
 
 /// Key used to identify a ROM/ECU variant.
 ///

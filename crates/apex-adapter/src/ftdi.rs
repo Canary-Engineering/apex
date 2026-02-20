@@ -3,6 +3,7 @@
 //! With feature `serial`: full ISO-TP over serial at 500k baud (K+DCAN format).
 //! Without: stub for mobile FFI (app provides bytes via native layer).
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use apex_common::CanaryError;
@@ -25,6 +26,10 @@ const CAN_ID_REQUEST: u32 = 0x6F1;
 #[allow(dead_code)]
 const CAN_ID_RESPONSE: u32 = 0x6F9;
 
+/// Maximum number of NRC 0x78 (ResponsePending) replies before aborting.
+#[cfg(feature = "serial")]
+const MAX_PENDING_RETRIES: usize = 200;
+
 /// FTDI USB vendor ID.
 pub const FTDI_VENDOR_ID: u16 = 0x0403;
 
@@ -40,7 +45,7 @@ pub const FTDI_PRODUCT_ID_ALT: u16 = 0x0000;
 /// and performs ISO-TP over K+DCAN frame format. Without the feature, this is
 /// a stub for the closed app's FFI layer.
 pub struct FtdiAdapter {
-    connected: bool,
+    connected: AtomicBool,
     info: AdapterInfo,
     #[cfg(feature = "serial")]
     port: Option<tokio::sync::Mutex<tokio_serial::SerialStream>>,
@@ -52,7 +57,7 @@ impl FtdiAdapter {
     /// Create a new FTDI adapter instance.
     pub fn new() -> Self {
         Self {
-            connected: false,
+            connected: AtomicBool::new(false),
             info: AdapterInfo {
                 name: "K+DCAN / FTDI USB".into(),
                 connection_type: ConnectionType::Usb {
@@ -102,7 +107,7 @@ impl FtdiAdapter {
             // 0xF1..=0xF9: 100..900 microseconds
             0xF1..=0xF9 => Duration::from_micros((stmin as u64 - 0xF0) * 100),
             // Reserved/unsupported: treat as 0 delay.
-            _ => Duration::from_millis(0),
+            _ => Duration::from_millis(127),
         }
     }
 
@@ -115,10 +120,14 @@ impl FtdiAdapter {
         let frame = pack_kdcan_frame(can_id, data);
         port.write_all(&frame)
             .await
-            .map_err(|e| CanaryError::Internal(format!("serial write: {e}")))?;
+            .map_err(|e| CanaryError::ConnectionLost {
+                reason: format!("serial write: {e}"),
+            })?;
         port.flush()
             .await
-            .map_err(|e| CanaryError::Internal(format!("serial flush: {e}")))?;
+            .map_err(|e| CanaryError::ConnectionLost {
+                reason: format!("serial flush: {e}"),
+            })?;
         Ok(())
     }
 
@@ -147,12 +156,19 @@ impl FtdiAdapter {
                 .map_err(|_| CanaryError::Timeout {
                     timeout_ms: timeout.as_millis() as u64,
                 })?
-                .map_err(|e| CanaryError::Internal(format!("serial read header: {e}")))?;
+                .map_err(|e| CanaryError::ConnectionLost {
+                    reason: format!("serial read header: {e}"),
+                })?;
             let can_id = (header[0] as u32) << 24
                 | (header[1] as u32) << 16
                 | (header[2] as u32) << 8
                 | header[3] as u32;
             let dlc = header[4];
+            if dlc == 0 || dlc > 8 {
+                return Err(CanaryError::ConnectionLost {
+                    reason: format!("invalid CAN DLC: {dlc}, serial stream may be desynchronized"),
+                });
+            }
 
             let elapsed = start.elapsed();
             if elapsed >= timeout {
@@ -169,7 +185,9 @@ impl FtdiAdapter {
                 .map_err(|_| CanaryError::Timeout {
                     timeout_ms: timeout.as_millis() as u64,
                 })?
-                .map_err(|e| CanaryError::Internal(format!("serial read data: {e}")))?;
+                .map_err(|e| CanaryError::ConnectionLost {
+                    reason: format!("serial read data: {e}"),
+                })?;
 
             if can_id != expected_id {
                 tracing::debug!(
@@ -200,8 +218,10 @@ impl FtdiAdapter {
         Self::write_can_frame(port, CAN_ID_REQUEST, &first).await?;
 
         // Read FlowControl (ISO-TP): 0x30 FS BS STmin.
+        const MAX_FC_WAITS: usize = 1000;
         let mut bs: u8;
         let mut stmin: Duration;
+        let mut fc_wait_count = 0usize;
         loop {
             let fc = Self::read_can_frame(port, CAN_ID_RESPONSE, timeout).await?;
             if (fc[0] & 0xF0) != 0x30 {
@@ -216,7 +236,12 @@ impl FtdiAdapter {
                     break;
                 }
                 0x01 => {
-                    // Wait: keep reading FC frames.
+                    fc_wait_count += 1;
+                    if fc_wait_count > MAX_FC_WAITS {
+                        return Err(CanaryError::Internal(
+                            "ECU sent too many FlowControl Wait frames".into(),
+                        ));
+                    }
                     continue;
                 }
                 0x02 => {
@@ -238,6 +263,7 @@ impl FtdiAdapter {
             // If ECU requested block segmentation, stop and wait for the next FlowControl.
             if bs != 0 && sent_in_block >= bs {
                 sent_in_block = 0;
+                let mut fc_wait_count2 = 0usize;
                 loop {
                     let fc = Self::read_can_frame(port, CAN_ID_RESPONSE, timeout).await?;
                     if (fc[0] & 0xF0) != 0x30 {
@@ -250,7 +276,15 @@ impl FtdiAdapter {
                             stmin = Self::stmin_to_duration(fc[2]);
                             break;
                         }
-                        0x01 => continue,
+                        0x01 => {
+                            fc_wait_count2 += 1;
+                            if fc_wait_count2 > MAX_FC_WAITS {
+                                return Err(CanaryError::Internal(
+                                    "ECU sent too many FlowControl Wait frames".into(),
+                                ));
+                            }
+                            continue;
+                        }
                         0x02 => {
                             return Err(CanaryError::Internal(
                                 "ISO-TP flow control overflow/abort".into(),
@@ -270,7 +304,7 @@ impl FtdiAdapter {
             Self::write_can_frame(port, CAN_ID_REQUEST, &frame).await?;
             sent_in_block = sent_in_block.saturating_add(1);
             rest = if rest.len() > 7 { &rest[7..] } else { &[] };
-            seq = (seq % 15) + 1;
+            seq = (seq + 1) & 0x0F;
             if !rest.is_empty() && !stmin.is_zero() {
                 tokio::time::sleep(stmin).await;
             }
@@ -291,6 +325,12 @@ impl FtdiAdapter {
         }
 
         let total_len = total_or_len;
+        const MAX_ISOTP_LEN: usize = 4095;
+        if total_len > MAX_ISOTP_LEN || total_len == 0 {
+            return Err(CanaryError::Internal(format!(
+                "ISO-TP first frame length out of range: {total_len}"
+            )));
+        }
         let mut out = Vec::with_capacity(total_len);
         out.extend_from_slice(first_chunk);
 
@@ -298,16 +338,24 @@ impl FtdiAdapter {
         let fc = flow_control_frame();
         Self::write_can_frame(port, CAN_ID_REQUEST, &fc).await?;
 
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
         let mut expected_seq = 1u8;
         while out.len() < total_len {
-            let cf = Self::read_can_frame(port, CAN_ID_RESPONSE, timeout).await?;
+            let remaining = deadline
+                .checked_duration_since(tokio::time::Instant::now())
+                .unwrap_or_default()
+                .min(timeout);
+            if remaining.is_zero() {
+                return Err(CanaryError::Timeout { timeout_ms: 30000 });
+            }
+            let cf = Self::read_can_frame(port, CAN_ID_RESPONSE, remaining).await?;
             if (cf[0] & 0xF0) != 0x20 {
                 return Err(CanaryError::Internal("expected consecutive frame".into()));
             }
             if (cf[0] & 0x0F) != expected_seq {
                 return Err(CanaryError::Internal("wrong consecutive sequence".into()));
             }
-            expected_seq = (expected_seq % 15) + 1;
+            expected_seq = (expected_seq + 1) & 0x0F;
             let need = (total_len - out.len()).min(7);
             out.extend_from_slice(&cf[1..1 + need]);
         }
@@ -358,7 +406,7 @@ impl Transport for FtdiAdapter {
                     reason: format!("open {path}: {e}"),
                 })?;
             self.port = Some(tokio::sync::Mutex::new(stream));
-            self.connected = true;
+            self.connected.store(true, Ordering::Release);
             if self.port_path.is_none() {
                 self.port_path = Some(path.to_string());
             }
@@ -378,15 +426,20 @@ impl Transport for FtdiAdapter {
         {
             self.port = None;
         }
-        self.connected = false;
+        self.connected.store(false, Ordering::Release);
         Ok(())
     }
 
     fn is_connected(&self) -> bool {
-        self.connected
+        self.connected.load(Ordering::Acquire)
     }
 
     async fn send_receive(&self, request: &Bytes, timeout: Duration) -> Result<Bytes, CanaryError> {
+        if !self.is_connected() {
+            return Err(CanaryError::ConnectionLost {
+                reason: "adapter not connected".into(),
+            });
+        }
         #[cfg(feature = "serial")]
         {
             let mut port_guard = self
@@ -396,14 +449,42 @@ impl Transport for FtdiAdapter {
                 .lock()
                 .await;
 
-            Self::send_isotp_pdu(&mut port_guard, request.as_ref(), timeout).await?;
+            Self::send_isotp_pdu(&mut port_guard, request.as_ref(), timeout)
+                .await
+                .map_err(|e| {
+                    if matches!(&e, CanaryError::ConnectionLost { .. }) {
+                        self.connected.store(false, Ordering::Release);
+                    }
+                    e
+                })?;
 
             // UDS "response pending" (NRC 0x78) is a valid intermediate response
             // for long-running operations (e.g., erase routines). Keep reading until
             // the final positive/negative response is received.
-            let mut resp = Self::read_isotp_pdu(&mut port_guard, timeout).await?;
+            let mut resp = Self::read_isotp_pdu(&mut port_guard, timeout)
+                .await
+                .map_err(|e| {
+                    if matches!(&e, CanaryError::ConnectionLost { .. }) {
+                        self.connected.store(false, Ordering::Release);
+                    }
+                    e
+                })?;
+            let mut pending_count = 0usize;
             while resp.len() >= 3 && resp[0] == 0x7F && resp[2] == 0x78 {
-                resp = Self::read_isotp_pdu(&mut port_guard, timeout).await?;
+                pending_count += 1;
+                if pending_count > MAX_PENDING_RETRIES {
+                    return Err(CanaryError::Internal(
+                        "ECU sent too many ResponsePending (0x78) NRCs".into(),
+                    ));
+                }
+                resp = Self::read_isotp_pdu(&mut port_guard, timeout)
+                    .await
+                    .map_err(|e| {
+                        if matches!(&e, CanaryError::ConnectionLost { .. }) {
+                            self.connected.store(false, Ordering::Release);
+                        }
+                        e
+                    })?;
             }
             Ok(resp)
         }
@@ -417,6 +498,11 @@ impl Transport for FtdiAdapter {
     }
 
     async fn send(&self, request: &Bytes) -> Result<(), CanaryError> {
+        if !self.is_connected() {
+            return Err(CanaryError::ConnectionLost {
+                reason: "adapter not connected".into(),
+            });
+        }
         #[cfg(feature = "serial")]
         {
             let mut port_guard = self
@@ -428,7 +514,14 @@ impl Transport for FtdiAdapter {
             // `send()` is used for silent keep-alives (TesterPresent 0x3E 0x80) and
             // similar fire-and-forget messages. We still need to complete ISO-TP
             // framing, including FlowControl handling for multi-frame requests.
-            Self::send_isotp_pdu(&mut port_guard, request.as_ref(), Duration::from_secs(2)).await?;
+            Self::send_isotp_pdu(&mut port_guard, request.as_ref(), Duration::from_secs(2))
+                .await
+                .map_err(|e| {
+                    if matches!(&e, CanaryError::ConnectionLost { .. }) {
+                        self.connected.store(false, Ordering::Release);
+                    }
+                    e
+                })?;
             Ok(())
         }
         #[cfg(not(feature = "serial"))]
@@ -441,7 +534,7 @@ impl Transport for FtdiAdapter {
     }
 
     fn adapter_info(&self) -> Option<&AdapterInfo> {
-        if self.connected {
+        if self.connected.load(Ordering::Acquire) {
             Some(&self.info)
         } else {
             None

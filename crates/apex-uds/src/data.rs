@@ -33,10 +33,10 @@ impl CommonDid {
             // These are typical BMW DID assignments; exact values will be
             // confirmed during RE. Placeholder values for now.
             Self::HardwarePartNumber => 0xF191,
-            Self::SoftwareVersion => 0xF195,
+            Self::SoftwareVersion => 0xF189,
             Self::SerialNumber => 0xF18C,
             Self::Vin => 0xF190,
-            Self::CalibrationId => 0xF197,
+            Self::CalibrationId => 0xF194,
         }
     }
 }

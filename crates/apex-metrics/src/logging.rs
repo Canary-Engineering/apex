@@ -24,6 +24,12 @@ use serde::{Deserialize, Serialize};
 use crate::channel::{ChannelDefinition, ChannelReadMethod};
 use crate::{DataSample, MonitorConfig};
 
+/// Maximum number of samples retained in a logging session.
+///
+/// When the buffer exceeds this limit the oldest samples are drained
+/// to prevent unbounded memory growth during long sessions.
+const MAX_SAMPLES: usize = 500_000;
+
 /// State of a logging session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum LoggingState {
@@ -240,6 +246,12 @@ impl<T: Transport> LoggingSession<T> {
         }
 
         self.samples.extend(batch.clone());
+
+        if self.samples.len() > MAX_SAMPLES {
+            let drain_count = self.samples.len() - MAX_SAMPLES;
+            self.samples.drain(..drain_count);
+        }
+
         Ok(batch)
     }
 
@@ -282,7 +294,10 @@ impl<T: Transport> LoggingSession<T> {
         for sample in &self.samples {
             csv.push_str(&format!(
                 "{},{},{:.3},{}\n",
-                sample.timestamp_ms, sample.channel_id, sample.decoded_value, sample.unit
+                sample.timestamp_ms,
+                csv_escape(&sample.channel_id),
+                sample.decoded_value,
+                csv_escape(&sample.unit),
             ));
         }
         csv
@@ -299,11 +314,21 @@ impl<T: Transport> LoggingSession<T> {
     }
 }
 
+/// Escape a field value for safe inclusion in CSV output.
+fn csv_escape(s: &str) -> String {
+    if s.contains(',') || s.contains('"') || s.contains('\n') || s.contains('\r') {
+        format!("\"{}\"", s.replace('"', "\"\""))
+    } else {
+        s.to_string()
+    }
+}
+
 /// Decode raw bytes into an unsigned integer (big-endian).
 fn decode_raw_integer(bytes: &[u8]) -> u64 {
     let mut value: u64 = 0;
-    for &b in bytes {
-        value = (value << 8) | b as u64;
+    let effective = if bytes.len() > 8 { &bytes[bytes.len() - 8..] } else { bytes };
+    for &b in effective {
+        value = (value << 8) | (b as u64);
     }
     value
 }

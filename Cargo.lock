@@ -19,7 +19,7 @@ checksum = "5f0e0fee31ef5ed1ba1316088939cea399010ed7731dba877ed44aeb407a75ea"
 
 [[package]]
 name = "apex-adapter"
-version = "0.1.0"
+version = "0.9.3"
 dependencies = [
  "apex-backup",
  "apex-common",
@@ -37,7 +37,7 @@ dependencies = [
 
 [[package]]
 name = "apex-backup"
-version = "0.1.0"
+version = "0.9.3"
 dependencies = [
  "apex-common",
  "apex-flash",
@@ -57,24 +57,25 @@ dependencies = [
 
 [[package]]
 name = "apex-common"
-version = "0.1.0"
+version = "0.9.3"
 dependencies = [
  "chrono",
  "serde",
  "serde_json",
  "thiserror 2.0.18",
+ "tracing",
 ]
 
 [[package]]
 name = "apex-compress"
-version = "0.1.0"
+version = "0.9.3"
 dependencies = [
  "thiserror 2.0.18",
 ]
 
 [[package]]
 name = "apex-ffi"
-version = "0.1.0"
+version = "0.9.3"
 dependencies = [
  "apex-adapter",
  "apex-backup",
@@ -96,7 +97,7 @@ dependencies = [
 
 [[package]]
 name = "apex-flash"
-version = "0.1.0"
+version = "0.9.3"
 dependencies = [
  "apex-common",
  "apex-compress",
@@ -117,7 +118,7 @@ dependencies = [
 
 [[package]]
 name = "apex-metrics"
-version = "0.1.0"
+version = "0.9.3"
 dependencies = [
  "apex-common",
  "apex-test-utils",
@@ -136,7 +137,7 @@ dependencies = [
 
 [[package]]
 name = "apex-test-utils"
-version = "0.1.0"
+version = "0.9.3"
 dependencies = [
  "apex-common",
  "apex-compress",
@@ -148,17 +149,18 @@ dependencies = [
 
 [[package]]
 name = "apex-transport"
-version = "0.1.0"
+version = "0.9.3"
 dependencies = [
  "apex-common",
  "bytes",
  "thiserror 2.0.18",
  "tokio",
+ "tracing",
 ]
 
 [[package]]
 name = "apex-tune-format"
-version = "0.1.0"
+version = "0.9.3"
 dependencies = [
  "apex-common",
  "bytes",
@@ -172,7 +174,7 @@ dependencies = [
 
 [[package]]
 name = "apex-uds"
-version = "0.1.0"
+version = "0.9.3"
 dependencies = [
  "apex-common",
  "apex-test-utils",
@@ -188,7 +190,7 @@ dependencies = [
 
 [[package]]
 name = "apex-xdf"
-version = "0.1.0"
+version = "0.9.3"
 dependencies = [
  "roxmltree",
  "serde",

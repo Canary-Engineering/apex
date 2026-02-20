@@ -104,3 +104,39 @@ The `isotp` module contains:
 - response frame parsing
 
 Unit tests validate frame-level formatting and round-trips.
+
+## Transport Hardening (v0.9.4)
+
+The transport layer received significant safety hardening in the v0.9.4
+security audit:
+
+### Connection State
+
+All three adapters use `AtomicBool` (with `Acquire`/`Release` ordering)
+for the connected flag. `send_receive` and `send` check `is_connected()`
+at entry for immediate fail-fast. I/O errors automatically clear the
+flag. TCP connect uses a 5-second timeout.
+
+### HSFZ Stream Desynchronization Prevention
+
+Four error paths in `read_frame` that consumed the HSFZ length header
+but failed on the body now mark the connection as broken before returning.
+Without this, subsequent reads would interpret mid-frame bytes as new
+frame headers — a critical issue that could cause the flash layer to
+misinterpret garbage as a successful transfer acknowledgment.
+
+`build_frame` now validates payload length against `MAX_HSFZ_LEN` and
+returns `Result` instead of silently truncating.
+
+### ISO-TP Safety
+
+- **Sequence number wrapping**: Fixed `(seq % 15) + 1` to `(seq + 1) & 0x0F`
+  (ISO 15765-2 specifies 0x0F → 0x00, not 0x0F → 0x01).
+- **First frame length**: Guard rejects payloads > 4095 bytes to prevent
+  silent overflow of the 12-bit PCI length field.
+- **Reassembly bounds**: `read_isotp_pdu` validates `total_len <= 4095`
+  and enforces a 30-second aggregate deadline. Prevents infinite blocking.
+- **DLC validation**: Invalid DLC (0 or >8) returns `ConnectionLost`.
+- **FlowControl Wait limit**: Sender stops after 1000 FC Wait frames.
+- **STmin reserved values**: Reserved STmin (0x80–0xF0, 0xFA–0xFF) treated
+  as 127ms per ISO 15765-2, not 0ms.

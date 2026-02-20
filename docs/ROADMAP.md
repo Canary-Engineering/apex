@@ -1,6 +1,6 @@
 # Roadmap — What's Left and How Close We Are
 
-Last updated: 2026-02-19
+Last updated: 2026-02-20
 
 A brutally honest assessment of where apex stands relative to a
 production-ready MHD Flasher clone.
@@ -11,9 +11,10 @@ production-ready MHD Flasher clone.
 
 | Metric | Value |
 |--------|-------|
-| Rust source lines (apex core) | ~25,700 |
+| Rust source lines (apex core) | ~30,700 |
 | Crates | 12 |
-| Tests passing | 489 |
+| Tests passing | 556 |
+| Security audit rounds | 5 (85+ fixes) |
 | RE findings verified | 12 major items |
 | Firmware ROMs analyzed | 124 |
 | XDF files validated | 102 |
@@ -75,7 +76,6 @@ commercial tool behavior:
 |-----------|-------------|----------------|--------|
 | MultiMap/live switching | Full type system, menu FSM, UDS services (0x23, 0x3D, 0x2F), MapSwitchBase template, live_adjust executor, FFI `apex_switch_map` | RAM addresses remain placeholders (0x00000000) pending RE. DME-side code blobs for menu FSM still need RE. | **20-30 hrs** |
 | KWP2000 protocol | Service IDs, session types, NRC codes, MSD80 constants, `Kwp2000Client<T>` stub | Full KWP2000-on-CAN client implementation. Transport-level protocol handling. | **60-80 hrs** |
-| OBD unlock detection | `OBDUnlockStatus`, `BootloaderOp`, `check_unlock_status()` stub | Bootloader signature pattern matching for unlock detection. | **10-20 hrs** |
 
 ---
 
@@ -99,11 +99,13 @@ These are features MHD has that apex has zero code for:
 ### Can we flash an ECU today?
 
 **Almost.** The software blockers are resolved — NRV2B compression is
-implemented, ROM database has 96 real entries, and all 46+ flash options
-have XDF-backed resolvers. One blocker remains:
+implemented, ROM database has 96 real entries, all 46+ flash options
+have XDF-backed resolvers, and 5 rounds of security auditing have
+hardened the entire protocol/transport/FFI stack (85+ fixes, 556 tests
+passing, 0 warnings). One blocker remains:
 
 1. **No hardware testing** -- Zero bytes have been sent to a real ECU.
-   The protocol stack is tested against mocks only (489 tests passing).
+   The protocol stack is tested against mocks only (556 tests passing).
    We need to connect to a real B58 ECU and validate: session entry,
    DID reads, security access, and a non-destructive RequestUpload
    before attempting any write.
@@ -217,4 +219,3 @@ The highest-risk remaining unknown is **whether the ECU accepts our
 protocol implementation at all**. Everything is based on RE and mocks.
 The first real ECU connection will either validate months of work or
 reveal fundamental issues. That test should happen as soon as possible.
-possible.

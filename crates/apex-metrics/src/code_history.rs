@@ -39,7 +39,7 @@ impl CodeHistory {
         for (code, desc, status) in dtcs {
             if let Some(entry) = self.entries.iter_mut().find(|e| e.dtc_code == *code) {
                 entry.last_seen = timestamp.to_string();
-                entry.occurrence_count += 1;
+                entry.occurrence_count = entry.occurrence_count.saturating_add(1);
                 entry.status = *status;
                 if entry.description.is_empty() && !desc.is_empty() {
                     entry.description = desc.clone();
