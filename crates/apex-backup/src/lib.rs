@@ -14,6 +14,16 @@ use chrono::Utc;
 use serde::{Deserialize, Serialize};
 
 /// A complete ECU backup with metadata.
+///
+/// # Serialization
+///
+/// The `data` field is excluded from JSON serialization (`#[serde(skip)]`)
+/// because backup data can be 7-30 MB. When deserializing from JSON, `data`
+/// will be an empty `Vec`. The raw data must be stored/loaded separately
+/// (e.g., as a companion `.bin` file alongside the JSON metadata).
+///
+/// Use [`has_data()`](Self::has_data) to check whether the backup contains
+/// actual calibration bytes before attempting a restore.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EcuBackup {
     /// The ECU this backup was taken from.
@@ -25,8 +35,49 @@ pub struct EcuBackup {
     /// Size of the backup data in bytes.
     pub size: u32,
     /// Raw backup data (calibration area bytes).
+    ///
+    /// Excluded from JSON serialization. When loading from JSON, this will
+    /// be empty — the raw data must be loaded separately and attached.
     #[serde(skip)]
     pub data: Vec<u8>,
+}
+
+impl EcuBackup {
+    /// Returns `true` if this backup contains actual calibration data.
+    ///
+    /// A backup deserialized from JSON will have empty data; this method
+    /// lets callers detect that before attempting a restore.
+    pub fn has_data(&self) -> bool {
+        !self.data.is_empty()
+    }
+
+    /// Validate that the backup data matches the stored checksum and size.
+    pub fn validate(&self) -> Result<(), CanaryError> {
+        if !self.has_data() {
+            return Err(CanaryError::InvalidTuneFile {
+                reason: "backup data is empty — was this loaded from JSON without \
+                         attaching the raw .bin data?"
+                    .into(),
+            });
+        }
+        if self.data.len() != self.size as usize {
+            return Err(CanaryError::InvalidTuneFile {
+                reason: format!(
+                    "backup data length ({}) does not match stored size ({})",
+                    self.data.len(),
+                    self.size
+                ),
+            });
+        }
+        let actual_crc = apex_tune_format::crc32(&self.data);
+        if actual_crc != self.checksum {
+            return Err(CanaryError::ChecksumMismatch {
+                expected: self.checksum,
+                actual: actual_crc,
+            });
+        }
+        Ok(())
+    }
 }
 
 /// Check whether a valid stock backup exists for the given ECU.

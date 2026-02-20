@@ -53,6 +53,11 @@ pub struct FlashConfig {
     /// The ECU being flashed.
     pub ecu_id: EcuId,
     /// Raw tune/calibration data to write.
+    ///
+    /// Note: `flash_ecu` clones this data internally because it needs to
+    /// mutate it (apply option patches, fix checksums). On memory-constrained
+    /// targets (mobile), callers should construct `FlashConfig` with the
+    /// data moved in (not cloned beforehand) to minimize peak memory.
     pub tune_data: Vec<u8>,
     /// Whether a stock backup has been verified to exist.
     pub backup_verified: bool,
@@ -344,13 +349,13 @@ fn key_derivation_for(
     match engine_family {
         apex_common::EngineFamily::N54 => Box::new(keys::Msd80KeyDerivation),
         apex_common::EngineFamily::N55 | apex_common::EngineFamily::S55 => {
-            Box::new(keys::Mevd172KeyDerivation)
+            Box::new(keys::mevd172_key_derivation())
         }
         apex_common::EngineFamily::B58
         | apex_common::EngineFamily::B48Gen2
-        | apex_common::EngineFamily::S63 => Box::new(keys::Mg1KeyDerivation),
-        apex_common::EngineFamily::S58 => Box::new(keys::Md1KeyDerivation),
-        apex_common::EngineFamily::N13 => Box::new(keys::Mevd172KeyDerivation),
+        | apex_common::EngineFamily::S63 => Box::new(keys::mg1_key_derivation()),
+        apex_common::EngineFamily::S58 => Box::new(keys::md1_key_derivation()),
+        apex_common::EngineFamily::N13 => Box::new(keys::mevd172_key_derivation()),
     }
 }
 
@@ -414,8 +419,14 @@ pub async fn flash_ecu<T: Transport>(
     // we resolved above. This catches cases where an MG1CS003 (MPC5777M) ECU
     // is being flashed with data intended for MG1CS024 (TC298), which have
     // different flash architectures.
-    if let Some(ref backup_fw) = config.stock_backup_firmware {
-        if let Some(subvariant) = apex_common::EcuSubVariant::from_firmware(backup_fw) {
+    // Also used below for checksum endianness detection.
+    let detected_subvariant = config
+        .stock_backup_firmware
+        .as_ref()
+        .and_then(|fw| apex_common::EcuSubVariant::from_firmware(fw));
+
+    if config.stock_backup_firmware.is_some() {
+        if let Some(subvariant) = detected_subvariant {
             let expected_ecu_type = subvariant.ecu_type();
             if expected_ecu_type != ecu_type {
                 return Err(CanaryError::FlashWriteRejected {
@@ -572,14 +583,24 @@ pub async fn flash_ecu<T: Transport>(
             }
         }
     }
-    // Determine checksum endianness from ECU type.
-    // MD1 is always big-endian (TC387 TriCore with BE checksum layout).
-    // MG1 is usually little-endian (TC298 TriCore), but MG1CS003 on MPC5777M
-    // (PowerPC) is big-endian. To handle this, SGBM sub-variant detection
-    // is needed: if EcuSubVariant::from_sgbm_id() returns Mg1cs003 and
-    // processor() returns Mpc5777m, set big_endian = true.
-    // TODO: Implement SGBM-based endianness detection for MG1CS003/MPC5777M.
-    let checksum_big_endian = matches!(ecu_type, EcuType::Md1);
+    // Determine checksum endianness from the SGBM-detected sub-variant when
+    // available. MG1CS003 runs on NXP MPC5777M (PowerPC, big-endian) while
+    // MG1CS024/MG1CS201 run on AURIX TC298 (TriCore, little-endian).
+    // Without sub-variant detection, fall back to EcuType: MD1 is always LE
+    // (TC387), and MG1 defaults to LE (most common; MG1CS003 owners MUST
+    // provide stock_backup_firmware for correct detection).
+    let checksum_big_endian = if let Some(sv) = detected_subvariant {
+        sv.is_big_endian()
+    } else {
+        if matches!(ecu_type, EcuType::Mg1) {
+            tracing::warn!(
+                "MG1 ECU without SGBM sub-variant detection: defaulting to little-endian \
+                 checksums. If this is an MG1CS003 (MPC5777M), provide stock_backup_firmware \
+                 in FlashConfig for correct big-endian checksum handling."
+            );
+        }
+        false
+    };
     let checksums_fixed = checksum_fix::fix_checksums(&mut tune_data, checksum_big_endian, cal_start);
     tracing::info!("Checksum correction: {} checksums fixed", checksums_fixed);
     if checksums_fixed == 0 {

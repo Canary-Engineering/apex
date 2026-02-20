@@ -1,3 +1,4 @@
+#![deny(unsafe_op_in_unsafe_fn)]
 //! C ABI exports for the apex ECU core library.
 //!
 //! This crate provides `extern "C"` functions callable from JNI (Android)
@@ -158,6 +159,15 @@ impl SessionInner {
     }
 }
 
+// Per-thread error storage for the FFI boundary.
+//
+// Thread-safety note: all FFI entry points use `runtime.block_on(...)` which
+// executes the future on the *calling* thread. Errors are returned via `Result`
+// and converted to strings by `ffi_catch!` / `jni_catch!` on the same thread.
+// This means `set_error` and `apex_get_last_error` always operate on the same
+// thread's TLS. If a future internally uses `tokio::spawn` to offload work,
+// errors from spawned tasks must be propagated back via the `Result` — calling
+// `set_error` from a spawned task would store the error in the wrong thread.
 thread_local! {
     static LAST_ERROR: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
 }
@@ -564,7 +574,13 @@ pub unsafe extern "C" fn apex_compress_nrv2b(
 /// Free compressed data returned by `apex_compress_nrv2b`.
 ///
 /// # Safety
-/// `ptr` must be from `apex_compress_nrv2b` or null.
+///
+/// - `ptr` must have been returned by `apex_compress_nrv2b`, or be null.
+/// - `len` must be the exact value written to `out_len` by `apex_compress_nrv2b`.
+/// - The `capacity == len` invariant is guaranteed because `apex_compress_nrv2b`
+///   converts to `Box<[u8]>` (which shrinks capacity to length) before leaking.
+///   Passing an incorrect `len` is undefined behavior.
+/// - Must not be called more than once for the same `ptr`.
 #[no_mangle]
 pub unsafe extern "C" fn apex_free_compressed(ptr: *mut u8, len: usize) {
     ffi_catch!((), {

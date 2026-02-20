@@ -143,6 +143,11 @@ pub trait Transport: Send + Sync {
     ///
     /// Returns a list of adapters found on the network or USB bus.
     /// An empty list means no adapters were detected.
+    ///
+    /// Some transports (WiFi, ENET) return a single hardcoded entry without
+    /// performing actual network scanning, since the caller typically already
+    /// knows the adapter address. This is valid — the method exists primarily
+    /// for USB/serial adapters where enumeration is meaningful.
     async fn discover(&self) -> Result<Vec<AdapterInfo>, CanaryError>;
 
     /// Open a connection to the adapter.
@@ -184,17 +189,26 @@ pub trait Transport: Send + Sync {
 
     /// Receive a response frame without sending a new request.
     ///
-    /// Used by the UDS layer to handle NRC 0x78 (ResponsePending): after
-    /// the initial `send_receive` returns a 0x78 response, the UDS client
-    /// calls `receive` in a loop to wait for the ECU's real response.
+    /// # NRC 0x78 dual-layer contract
     ///
-    /// Transports that already handle NRC 0x78 internally in their
-    /// `send_receive` implementation (WiFi, ENET, FTDI) do not need to
-    /// override this — the UDS layer will never see 0x78 from them.
+    /// NRC 0x78 (ResponsePending) is handled at two layers:
     ///
-    /// The default implementation returns an error, signaling that the
-    /// transport does not support standalone receive. The UDS layer will
-    /// then surface the 0x78 as a normal NRC error.
+    /// 1. **Transport layer** (preferred): WiFi, ENET, and FTDI adapters
+    ///    consume NRC 0x78 internally in `send_receive`, reading additional
+    ///    frames until the ECU's final response arrives (capped at 200
+    ///    retries). The UDS layer never sees 0x78 from these transports.
+    ///
+    /// 2. **UDS layer** (fallback): If a transport does NOT handle 0x78
+    ///    internally and the UDS client sees it in the response, it calls
+    ///    `receive()` in a loop (P2* timeout, up to 200 retries). This
+    ///    path only activates for transports that override `receive()`.
+    ///
+    /// Custom transports should either:
+    /// - Handle 0x78 internally (like WiFi/ENET/FTDI) and never surface it
+    /// - Override `receive()` and let 0x78 pass through from `send_receive`
+    ///
+    /// The default implementation returns an error, which causes the UDS
+    /// layer to surface 0x78 as a normal NRC error.
     async fn receive(&self, _timeout: Duration) -> Result<Bytes, CanaryError> {
         Err(CanaryError::Internal(
             "standalone receive not supported by this transport".into(),

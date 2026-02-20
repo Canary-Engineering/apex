@@ -58,45 +58,27 @@ fn crc32_style_key(seed: u32) -> u32 {
     key
 }
 
-/// MEVD17.2 (N55, S55) — CRC-style 4-byte seed/key (RFTX algorithm).
-pub struct Mevd172KeyDerivation;
+/// CRC-style 4-byte seed/key derivation used by MEVD17.2, MG1, and MD1 ECU families.
+///
+/// All three families use an identical CRC-32 LFSR algorithm (polynomial 0x04C11DB7,
+/// 32 rounds). Only the engine family label differs.
+pub struct Crc32KeyDerivation {
+    family: EngineFamily,
+}
 
-impl KeyDerivation for Mevd172KeyDerivation {
-    fn derive_key(&self, seed: &[u8]) -> Result<Vec<u8>, CanaryError> {
-        if seed.len() != 4 {
-            return Err(CanaryError::Internal(format!(
-                "MEVD17.2 expects 4-byte seed, got {}",
-                seed.len()
-            )));
-        }
-        let arr: [u8; 4] = seed.try_into().map_err(|_| {
-            CanaryError::Internal(format!(
-                "security seed length mismatch: expected 4 bytes, got {}",
-                seed.len()
-            ))
-        })?;
-        let s = u32::from_be_bytes(arr);
-        let key = crc32_style_key(s);
-        Ok(key.to_be_bytes().to_vec())
-    }
-
-    fn algorithm(&self) -> SecurityAlgorithm {
-        SecurityAlgorithm::Crc
-    }
-
-    fn engine_family(&self) -> EngineFamily {
-        EngineFamily::N55
+impl Crc32KeyDerivation {
+    /// Create a new CRC-32 key derivation for the given engine family.
+    pub fn new(family: EngineFamily) -> Self {
+        Self { family }
     }
 }
 
-/// MG1 (B58, B48) — CRC-style 4-byte seed/key (RFTX algorithm).
-pub struct Mg1KeyDerivation;
-
-impl KeyDerivation for Mg1KeyDerivation {
+impl KeyDerivation for Crc32KeyDerivation {
     fn derive_key(&self, seed: &[u8]) -> Result<Vec<u8>, CanaryError> {
         if seed.len() != 4 {
             return Err(CanaryError::Internal(format!(
-                "MG1 expects 4-byte seed, got {}",
+                "{:?} CRC key derivation expects 4-byte seed, got {}",
+                self.family,
                 seed.len()
             )));
         }
@@ -116,39 +98,23 @@ impl KeyDerivation for Mg1KeyDerivation {
     }
 
     fn engine_family(&self) -> EngineFamily {
-        EngineFamily::B58
+        self.family
     }
 }
 
-/// MD1 (S58) — same CRC-style 4-byte algorithm as MG1 (RFTX).
-pub struct Md1KeyDerivation;
+/// Create a [`Crc32KeyDerivation`] for MEVD17.2 (N55 / S55).
+pub fn mevd172_key_derivation() -> Crc32KeyDerivation {
+    Crc32KeyDerivation::new(EngineFamily::N55)
+}
 
-impl KeyDerivation for Md1KeyDerivation {
-    fn derive_key(&self, seed: &[u8]) -> Result<Vec<u8>, CanaryError> {
-        if seed.len() != 4 {
-            return Err(CanaryError::Internal(format!(
-                "MD1 expects 4-byte seed, got {}",
-                seed.len()
-            )));
-        }
-        let arr: [u8; 4] = seed.try_into().map_err(|_| {
-            CanaryError::Internal(format!(
-                "security seed length mismatch: expected 4 bytes, got {}",
-                seed.len()
-            ))
-        })?;
-        let s = u32::from_be_bytes(arr);
-        let key = crc32_style_key(s);
-        Ok(key.to_be_bytes().to_vec())
-    }
+/// Create a [`Crc32KeyDerivation`] for MG1 (B58 / B48).
+pub fn mg1_key_derivation() -> Crc32KeyDerivation {
+    Crc32KeyDerivation::new(EngineFamily::B58)
+}
 
-    fn algorithm(&self) -> SecurityAlgorithm {
-        SecurityAlgorithm::Crc
-    }
-
-    fn engine_family(&self) -> EngineFamily {
-        EngineFamily::S58
-    }
+/// Create a [`Crc32KeyDerivation`] for MD1 (S58).
+pub fn md1_key_derivation() -> Crc32KeyDerivation {
+    Crc32KeyDerivation::new(EngineFamily::S58)
 }
 
 #[cfg(test)]
@@ -172,5 +138,21 @@ mod tests {
         let a = crc32_style_key(seed);
         let b = crc32_style_key(seed);
         assert_eq!(a, b);
+    }
+
+    #[test]
+    fn crc32_key_derivation_all_families() {
+        let seed = [0x12u8, 0x34, 0x56, 0x78];
+        for factory in [mg1_key_derivation, mevd172_key_derivation, md1_key_derivation] {
+            let d = factory();
+            let key = d.derive_key(&seed).unwrap();
+            assert_eq!(key.len(), 4);
+        }
+        let d = mg1_key_derivation();
+        assert_eq!(d.engine_family(), EngineFamily::B58);
+        let d = mevd172_key_derivation();
+        assert_eq!(d.engine_family(), EngineFamily::N55);
+        let d = md1_key_derivation();
+        assert_eq!(d.engine_family(), EngineFamily::S58);
     }
 }

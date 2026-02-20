@@ -1168,7 +1168,7 @@ mod tests {
         mock.push_ok(&[0x67, 0x02]);
 
         let client = UdsClient::new(mock.clone());
-        let key_deriv = crate::keys::Mg1KeyDerivation;
+        let key_deriv = crate::keys::mg1_key_derivation();
         client
             .security_access(
                 crate::security_access::SecurityLevel::Programming,

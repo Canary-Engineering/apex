@@ -220,6 +220,14 @@ impl EcuSubVariant {
         }
     }
 
+    /// Whether this sub-variant uses big-endian checksum layout.
+    ///
+    /// MPC5777M (PowerPC) is big-endian; all TriCore variants are little-endian.
+    /// This determines Bosch10 checksum byte order during calibration patching.
+    pub fn is_big_endian(&self) -> bool {
+        matches!(self, Self::Mg1cs003)
+    }
+
     /// Memory map for this specific sub-variant.
     ///
     /// More precise than `EcuType::memory_map()` which uses a default
@@ -381,17 +389,23 @@ impl EcuMemoryMap {
             return None;
         }
 
+        let cal_size = flash_end.saturating_sub(cal_start_offset);
+        let cal_end = cal_start_offset.checked_add(cal_size)?;
+
         for sector in self.sectors.iter() {
             if sector.name == "Calibration" {
                 continue;
             }
             let sector_end = sector.start.checked_add(sector.size).unwrap_or(u32::MAX);
+            // Reject if cal_start falls inside this sector
             if cal_start_offset >= sector.start && cal_start_offset < sector_end {
                 return None;
             }
+            // Reject if this sector falls inside the new calibration region
+            if sector.start >= cal_start_offset && sector.start < cal_end {
+                return None;
+            }
         }
-
-        let cal_size = flash_end.saturating_sub(cal_start_offset);
 
         let mut sectors: Vec<MemorySector> = self
             .sectors
@@ -1021,18 +1035,18 @@ mod tests {
 
     #[test]
     fn with_cal_start_preserves_non_calibration_sectors() {
-        let sectors: &'static [MemorySector] = Box::leak(Box::new([
+        static SECTORS: [MemorySector; 3] = [
             MemorySector { name: "Bootloader", start: 0, size: 0x10000, protected: true },
             MemorySector { name: "Program", start: 0x10000, size: 0x20000, protected: true },
             MemorySector { name: "Calibration", start: 0x30000, size: 0x50000, protected: false },
-        ]));
+        ];
         let map = EcuMemoryMap {
             flash_start: 0,
             flash_size: 0x80000,
             block_size: 0x4000,
             transfer_size: 0x400,
             erase_required: true,
-            sectors,
+            sectors: &SECTORS,
         };
 
         let adjusted = map.with_cal_start(0x40000).unwrap();
@@ -1062,5 +1076,15 @@ mod tests {
         let info = determine_cal_start(&firmware, EcuType::Mg1).unwrap();
         assert_eq!(info.cal_start_offset, 0x13_0000);
         assert_eq!(info.source, CalStartSource::MemoryMapDefault);
+    }
+
+    #[test]
+    fn subvariant_endianness() {
+        assert!(EcuSubVariant::Mg1cs003.is_big_endian());
+        assert!(!EcuSubVariant::Mg1cs024.is_big_endian());
+        assert!(!EcuSubVariant::Mg1cs201.is_big_endian());
+        assert!(!EcuSubVariant::Md1.is_big_endian());
+        assert!(!EcuSubVariant::Mevd172.is_big_endian());
+        assert!(!EcuSubVariant::Msd80.is_big_endian());
     }
 }

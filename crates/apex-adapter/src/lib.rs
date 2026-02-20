@@ -20,5 +20,6 @@
 
 pub mod enet;
 pub mod ftdi;
+mod hsfz;
 mod isotp;
 pub mod wifi;
