@@ -2,7 +2,7 @@
 
 This file tracks what is intentionally stubbed or not implemented yet.
 
-Last updated: 2026-02-20 (v0.9.4)
+Last updated: 2026-02-23 (v0.9.4)
 
 ## Protocol Support
 
@@ -44,11 +44,13 @@ Current FTDI/K+DCAN ISO-TP behavior has been hardened (v0.9.4) but is not a full
 ## Remaining Gaps
 
 - **Hardware testing**: Zero bytes sent to a real ECU. All 556 tests use mocks.
-- **KWP2000 client**: Protocol types exist but no `Kwp2000Client` implementation.
-- **Bootloader patching**: Read/validate done; patch application logic not implemented.
-- **MultiMap RAM addresses**: Live adjustment addresses are placeholders (0xFFFFFFFF).
+- **Security access (seed/key)**: Partially resolved. MG1 supplier-level `0x11/0x12` RSA algorithm is now implemented from verified managed IL flow (`testerId + btldMajor + seed` -> MD5 -> RSA modPow -> word-swap). MEVD17.2 / MD1 programming-level behavior and N54 path still require hardware confirmation.
+- **MHD runtime validation gating**: `OSEED`/`KEY_CALCU`/`keyderiv` are recoverable from MHD package artifacts, but without an MHD license and live ECU session, end-to-end unlock path validation and ECU key acceptance cannot be confirmed.
+- **KWP2000 client**: Protocol types exist but no `Kwp2000Client` implementation. MHD has N54/MSD80 support; BM3 does not.
+- **Bootloader patching**: Read/validate done; patch application logic not implemented. RSA patch pattern and offsets documented in `dev/MG_FLASHER/MG_FLASHER_DEEP_RE_FINDINGS.md`.
+- **MultiMap RAM addresses**: Live adjustment addresses are placeholders (0xFFFFFFFF). MHD+ extension region 0x7104xx from XDF; runtime slot is ROM-specific.
 - **MG1CS003 big-endian checksum auto-detection**: Requires SGBM-based detection of MPC5777M vs TC298 sub-variant. Currently relies on caller-provided `big_endian` parameter.
-- **DID 0x2501 memory segmentation query**: Not yet implemented (third method for cal_start determination).
+- **DID 0x2501 memory segmentation query**: Not yet implemented. MHD/BM3/MG Flasher do not use it; rely on SGBM/DEADBEEF.
 
 ## Unlock State
 

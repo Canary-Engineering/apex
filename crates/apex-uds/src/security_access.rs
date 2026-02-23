@@ -18,12 +18,13 @@
 //! Authenticates the diagnostic tester to gain ECU write access.
 //! The algorithm varies by ECU type:
 //!
-//! | ECU Type | Engine(s) | Algorithm | Seed/Key Size |
-//! |----------|-----------|-----------|---------------|
-//! | MSD80/81 | N54 | XOR | 2 bytes |
-//! | MEVD17.2 | N55, S55 | CRC | 4 bytes |
-//! | MG1 | B58, B48 | CRC | 4 bytes |
-//! | MD1 | S58 | CRC | 4 bytes |
+//! | ECU Type | Engine(s) | Access Level | Algorithm | Seed/Key Size |
+//! |----------|-----------|--------------|-----------|---------------|
+//! | MSD80/81 | N54 | 0x01/0x02 | XOR (needs HW confirmation) | 2 bytes |
+//! | MEVD17.2 | N55, S55 | 0x01/0x02 | CRC (hypothesis, not HW-verified) | 4 bytes |
+//! | MG1 | B58, B48 | 0x11/0x12 | RSA/MD5 modPow (L3) | 8-byte seed, variable key |
+//! | MG1 (legacy/placeholder) | B58, B48 | 0x01/0x02 | CRC (hypothesis, not HW-verified) | 4 bytes |
+//! | MD1 | S58 | 0x01/0x02 | CRC (hypothesis, not HW-verified) | 4 bytes |
 //!
 //! ## Layer 2 — RSA Firmware Signature (bootloader)
 //!
@@ -46,26 +47,25 @@ use apex_common::CanaryError;
 /// Security access level (determines which sub-function pair to use).
 ///
 /// Different ECU families use different access levels:
-/// - `Programming` (0x01/0x02) — standard programming access for
-///   bench-unlocked MG1/MD1 ECUs and MEVD17.2 ECUs.
+/// - `Programming` (0x01/0x02) — programming/coding-level access used by
+///   multiple flows (still hardware-unverified in apex for MEVD17.2/MD1/legacy MG1).
 /// - `Extended` (0x05/0x06) — extended diagnostic access.
-/// - `Supplier` (0x11/0x12) — BMW supplier-level access, associated
-///   with RSA-based bootloader authentication on non-unlocked ECUs.
-///   Not needed on bench-unlocked units.
+/// - `Supplier` (0x11/0x12) — OEM/supplier-level access. MG1 L3
+///   security access (as implemented by commercial tooling) uses this
+///   level with an RSA-derived key.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SecurityLevel {
     /// Programming access (sub-functions 0x01/0x02).
     ///
-    /// Used for standard flash operations on bench-unlocked MG1/MD1
-    /// and for all operations on MSD80/81 after RSA bypass.
+    /// Used by programming/coding flows on MEVD17.2 and some legacy
+    /// MG1/MD1 paths, but hardware verification is still pending.
     Programming,
     /// Extended diagnostic access (sub-functions 0x05/0x06).
     Extended,
     /// Supplier / OEM access (sub-functions 0x11/0x12).
     ///
-    /// Used by BMW's own tooling. On non-bench-unlocked ECUs, this
-    /// level requires RSA-1024 signature as the key (128 bytes).
-    /// **Not needed** when ECU has been bench-unlocked.
+    /// Used by OEM/supplier tooling. MG1 L3 key derivation uses this
+    /// level with an RSA-derived variable-length key payload.
     Supplier,
 }
 
@@ -87,8 +87,6 @@ impl SecurityLevel {
 
 /// Describes the seed/key algorithm type used by an ECU family.
 ///
-/// This information is derived from reverse engineering of the RFTX
-/// flasher and community documentation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SecurityAlgorithm {
     /// XOR-based algorithm with 2-byte seed/key.
@@ -98,9 +96,16 @@ pub enum SecurityAlgorithm {
     Xor,
     /// CRC-based algorithm with 4-byte seed/key.
     ///
-    /// Used by newer BMW ECUs (MEVD17.2, MG1, MD1).
+    /// Used as the current hypothesis for MEVD17.2/MD1 and legacy MG1
+    /// programming-level flows. Hardware acceptance is still unverified.
     /// The key is computed using a CRC transform on the seed.
     Crc,
+    /// MG1 supplier-level RSA algorithm (0x11/0x12).
+    ///
+    /// Seed: 8 bytes. Key: variable length with a 4-byte header.
+    /// The key is computed as an MD5-derived integer raised with the
+    /// BTLD-specific private exponent modulo BTLD-specific modulus.
+    Mg1SupplierRsa,
 }
 
 impl SecurityAlgorithm {
@@ -109,6 +114,7 @@ impl SecurityAlgorithm {
         match self {
             Self::Xor => 2,
             Self::Crc => 4,
+            Self::Mg1SupplierRsa => 8,
         }
     }
 
@@ -117,6 +123,8 @@ impl SecurityAlgorithm {
         match self {
             Self::Xor => 2,
             Self::Crc => 4,
+            // Variable length based on BTLD key size.
+            Self::Mg1SupplierRsa => 0,
         }
     }
 }
@@ -127,10 +135,13 @@ impl SecurityAlgorithm {
 /// for computing the security access key from the ECU's seed. Implement
 /// this trait for each supported family.
 ///
-/// # Two algorithm families
+/// # Algorithm families
 ///
 /// - **XOR-based** (MSD80/MSD81, N54): 2-byte seed → 2-byte key via XOR.
-/// - **CRC-based** (MEVD17.2, MG1, MD1): 4-byte seed → 4-byte key via CRC.
+/// - **CRC-based** (MEVD17.2, MD1, legacy MG1 placeholder): 4-byte seed -> 4-byte key via CRC
+///   (currently a hypothesis, not yet hardware-verified).
+/// - **RSA-based** (MG1 supplier 0x11/0x12): 8-byte seed + context
+///   (tester ID + BTLD ID) → variable-length key.
 ///
 /// The exact constants and transforms must be reverse-engineered from ECU
 /// firmware or captured traffic.
@@ -176,6 +187,14 @@ pub trait KeyDerivation: Send + Sync {
     /// The computed key bytes to send back to the ECU, or an error
     /// if the seed is invalid or the algorithm fails.
     fn derive_key(&self, seed: &[u8]) -> Result<Vec<u8>, CanaryError>;
+
+    /// Optional extra bytes appended to `RequestSeed` (0x27, odd sub-function).
+    ///
+    /// Most ECUs do not need this and return `None`. MG1 supplier-level
+    /// access includes a 4-byte tester ID in the request payload.
+    fn request_seed_payload(&self) -> Option<Vec<u8>> {
+        None
+    }
 
     /// The security algorithm type this derivation implements.
     fn algorithm(&self) -> SecurityAlgorithm;
