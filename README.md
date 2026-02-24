@@ -158,8 +158,12 @@ Supported parse paths in `apex-tune-format`:
 The stack is in place for **bench-unlocked** B58 Gen1 ECUs (Bosch **MG1**):
 
 - MG1 memory map (calibration 0x810000, 192 KB, 1 KB transfer)
-- CRC 4-byte seed/key (Mg1KeyDerivation, matches community reference)
-- Flow: programming session → security access 0x01/0x02 → request download → transfer data → transfer exit
+- **Verified** supplier-level seed/key algorithm (`0x27 0x11/0x12`) recovered from managed IL:
+  - request payload includes tester ID `FF FF FF FF`
+  - 8-byte seed
+  - BTLD-major lookup (`GetL3Key`) + MD5/RSA `modPow` + 4-byte word-swap packing
+  - the BTLD-major key table itself (BMW's recovered `GetL3Key` data) is **not included in this repo**; set `APEX_MG1_L3_KEY_TABLE_PATH` to your own before using this path
+- Current `flash_ecu` path still uses programming-level `0x01/0x02` with CRC placeholder for MG1 until BTLD-ID sourcing + routing is fully integrated
 
 **You must:**
 
@@ -196,7 +200,7 @@ If you want unlock/re-lock/bootloader install flows (as exposed by commercial ap
 |--------|----------|----------|--------|
 | B58 | MG1 | UDS | Bench unlock required |
 | N54 | MSD80/81 | KWP2000 | Planned (KWP2000-on-CAN not implemented yet) |
-| N55, S55 | MEVD17.2 | UDS | CRC seed/key |
+| N55, S55 | MEVD17.2 | UDS | Programming seed/key still pending hardware verification |
 | S58 | MD1 | UDS | Bench unlock required |
 | B48 Gen2, S63, N13 | MG1 / MEVD17.2 | UDS | As per ECU type |
 

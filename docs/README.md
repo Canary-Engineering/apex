@@ -4,6 +4,11 @@ Primary documentation for this workspace lives in this `docs/` directory.
 
 Reverse engineering notes and external reference material live in the outer `dev/` folder (sibling to `apex/`). The `apex/` repo avoids vendor/tool naming in code and in-repo docs; use the `dev/` notes when you need that context.
 
+## Current Verification Status
+
+- MG1 supplier-level UDS security access (`0x27 0x11/0x12`) seed/key is verified and implemented in `apex-uds`.
+- Programming-level security access (`0x27 0x01/0x02`) for MEVD17.2/MD1/legacy MG1 still requires hardware verification.
+
 ## Read This First
 
 - `../README.md`: project overview, quick start, and current capabilities
@@ -34,7 +39,8 @@ Reverse engineering notes and external reference material live in the outer `dev
 - `ADDRESS_MODEL.md`: definitive ECU address model (PFLASH_BASE, UDS logical, XDF offsets)
 - `ECU_MEMORY_MAPS.md`: verified memory map reference with evidence
 - `BOSCH_CHECKSUMS.md`: Bosch ERCOSEK checksum system documentation
-- `RESEARCH_STATUS.md`: master RE status with 12 verified items and remaining gaps
+- `RESEARCH_STATUS.md`: master RE status with 13 verified items (including MG1 supplier seed/key) and remaining gaps
+- `CODEBASE_INDEX.md`: workspace inventory + readiness snapshot
 - `ROADMAP.md`: honest assessment of where the project stands
 
 ## Version History

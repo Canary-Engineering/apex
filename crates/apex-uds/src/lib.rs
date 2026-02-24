@@ -159,7 +159,10 @@ impl<T: Transport> UdsClient<T> {
         if response.len() >= 3 && response[0] == NRC_SERVICE_ID && response[2] == 0x21 {
             for _ in 0..3 {
                 tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-                response = self.transport.send_receive(&request_bytes, self.timeout).await?;
+                response = self
+                    .transport
+                    .send_receive(&request_bytes, self.timeout)
+                    .await?;
                 if !(response.len() >= 3 && response[0] == NRC_SERVICE_ID && response[2] == 0x21) {
                     break;
                 }
@@ -257,7 +260,8 @@ impl<T: Transport> UdsClient<T> {
         if resp.len() >= 2 && resp[1] != session.sub_function() {
             return Err(CanaryError::Internal(format!(
                 "ECU entered session 0x{:02X} instead of requested 0x{:02X}",
-                resp[1], session.sub_function()
+                resp[1],
+                session.sub_function()
             )));
         }
         self.current_session = session;
@@ -272,7 +276,10 @@ impl<T: Transport> UdsClient<T> {
     ) -> Result<(), CanaryError> {
         let seed_sub = level.request_seed_sub();
         let key_sub = level.send_key_sub();
-        let req = [0x27u8, seed_sub];
+        let mut req = vec![0x27u8, seed_sub];
+        if let Some(payload) = key_derivation.request_seed_payload() {
+            req.extend(payload);
+        }
         let resp = self.send_request(&req).await?;
         // ISO 14229: positive response SID = request SID + 0x40 = 0x67.
         if resp.len() < 2 {
@@ -683,7 +690,8 @@ impl<T: Transport> UdsClient<T> {
         if data.len() != size as usize {
             return Err(CanaryError::Internal(format!(
                 "ReadMemoryByAddress returned {} bytes, expected {}",
-                data.len(), size
+                data.len(),
+                size
             )));
         }
         Ok(data)
@@ -749,7 +757,8 @@ impl<T: Transport> UdsClient<T> {
                 "map slot must be 1-based (1, 2, 3, ...)".into(),
             ));
         }
-        self.write_memory(memory::RAM_ACTIVE_MAP_SLOT, &[slot.saturating_sub(1)]).await
+        self.write_memory(memory::RAM_ACTIVE_MAP_SLOT, &[slot.saturating_sub(1)])
+            .await
     }
 
     /// Switch the active map via the appropriate UDS mechanism.
@@ -765,17 +774,13 @@ impl<T: Transport> UdsClient<T> {
     ) -> Result<(), CanaryError> {
         let cap = apex_common::multimap_capability(engine_family);
         match cap.switch_method {
-            apex_common::MapSwitchMethod::UdsRoutine => {
-                self.switch_active_map(slot).await
-            }
+            apex_common::MapSwitchMethod::UdsRoutine => self.switch_active_map(slot).await,
             apex_common::MapSwitchMethod::CalibrationOffset => {
                 self.write_active_map_slot(slot).await
             }
-            apex_common::MapSwitchMethod::Unknown => {
-                Err(CanaryError::Internal(format!(
-                    "map switch method not determined for engine family {engine_family}"
-                )))
-            }
+            apex_common::MapSwitchMethod::Unknown => Err(CanaryError::Internal(format!(
+                "map switch method not determined for engine family {engine_family}"
+            ))),
         }
     }
 
@@ -792,9 +797,13 @@ impl<T: Transport> UdsClient<T> {
     ///
     /// **Placeholder** — the RAM address is `0xFFFFFFFF` and must be replaced
     /// with the real ROM-specific address from reverse engineering.
-    pub async fn write_exhaust_flap_mode(&self, mode: apex_common::ExhaustFlapMode) -> Result<(), CanaryError> {
+    pub async fn write_exhaust_flap_mode(
+        &self,
+        mode: apex_common::ExhaustFlapMode,
+    ) -> Result<(), CanaryError> {
         let byte = apex_common::exhaust_flap_to_selection(mode);
-        self.write_memory(memory::RAM_EXHAUST_FLAP_MODE, &[byte]).await
+        self.write_memory(memory::RAM_EXHAUST_FLAP_MODE, &[byte])
+            .await
     }
 
     /// Read current ethanol content from ECU RAM.
@@ -813,7 +822,9 @@ impl<T: Transport> UdsClient<T> {
     /// Reads BMW DID 0xDD5C. The response is 2 bytes big-endian;
     /// the raw value is multiplied by 0.1 to produce volts (e.g. 124 → 12.4 V).
     pub async fn read_battery_voltage(&self) -> Result<f32, CanaryError> {
-        let payload = self.read_data_by_identifier(data::DID_BATTERY_VOLTAGE).await?;
+        let payload = self
+            .read_data_by_identifier(data::DID_BATTERY_VOLTAGE)
+            .await?;
         if payload.len() < 2 {
             return Err(CanaryError::Internal(
                 "battery voltage response too short (need 2 bytes)".into(),
@@ -828,7 +839,9 @@ impl<T: Transport> UdsClient<T> {
     /// Reads BMW DID 0x2504. Returns the number of times the ECU has
     /// been reprogrammed (2 bytes big-endian).
     pub async fn read_flash_counter(&self) -> Result<u16, CanaryError> {
-        let payload = self.read_data_by_identifier(data::DID_PROGRAMMING_COUNTER).await?;
+        let payload = self
+            .read_data_by_identifier(data::DID_PROGRAMMING_COUNTER)
+            .await?;
         if payload.len() < 2 {
             return Err(CanaryError::Internal(
                 "programming counter response too short (need 2 bytes)".into(),
@@ -1160,7 +1173,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn security_access_xor_b58() {
+    async fn security_access_programming_crc() {
         let mock = MockTransport::new();
         // Seed response: 0x67 0x01 + 4-byte seed
         mock.push_ok(&[0x67, 0x01, 0x12, 0x34, 0x56, 0x78]);
@@ -1184,6 +1197,38 @@ mod tests {
         // Second request: 0x27 0x02 (send key)
         assert_eq!(reqs[1][0], 0x27);
         assert_eq!(reqs[1][1], 0x02);
+    }
+
+    #[tokio::test]
+    async fn security_access_supplier_includes_tester_id_payload() {
+        let mock = MockTransport::new();
+        let seed = [0x01u8, 0x23, 0x45, 0x67, 0x89, 0xAB, 0xCD, 0xEF];
+        // Supplier seed response: 0x67 0x11 + 8-byte seed
+        mock.push_ok(&[
+            0x67, 0x11, seed[0], seed[1], seed[2], seed[3], seed[4], seed[5], seed[6], seed[7],
+        ]);
+        // Supplier key accepted
+        mock.push_ok(&[0x67, 0x12]);
+
+        let client = UdsClient::new(mock.clone());
+        let key_deriv = crate::keys::mg1_supplier_key_derivation(vec![
+            0x00, 0x00, 0x00, 0x03, 0x0F, 0x00, 0x00, 0x00,
+        ]);
+
+        client
+            .security_access(crate::security_access::SecurityLevel::Supplier, &key_deriv)
+            .await
+            .unwrap();
+
+        let reqs = mock.requests();
+        assert_eq!(reqs.len(), 2);
+
+        // First request: 0x27 0x11 + tester ID payload (FF FF FF FF)
+        assert_eq!(reqs[0].as_ref(), &[0x27, 0x11, 0xFF, 0xFF, 0xFF, 0xFF]);
+        // Second request: 0x27 0x12 + computed key bytes
+        assert_eq!(reqs[1][0], 0x27);
+        assert_eq!(reqs[1][1], 0x12);
+        assert!(reqs[1].len() > 2);
     }
 
     #[tokio::test]

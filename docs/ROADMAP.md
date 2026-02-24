@@ -42,7 +42,7 @@ commercial tool behavior:
 | WiFi transport | **Done** | HSFZ over WiFi (MHD adapter compatible) |
 | ECU type detection | **Done** | SGBM header parsing, sub-variant identification |
 | Memory maps | **Done** | All 5 ECU types, cross-validated with MHD + BM3 |
-| Security access | **Done** | CRC-32 LFSR key derivation, confirmed against BM3 |
+| Security access | **Partial** | MG1 supplier RSA path verified from managed IL; programming paths still need hardware confirmation |
 | Checksum system | **Done** | Bosch10, SUM32, SUM16, CRC32 for MEVD17.2 and TC298 |
 | cal_start detection | **Done** | DEADBEEF+36 for MEVD17.2, SGBM PST/DST for MG1/MD1 |
 | Data logging | **Done** | DID + RAM address channels, CSV export, .canarylog |
@@ -146,7 +146,7 @@ The reverse engineering work eliminated the biggest unknowns:
 | Unknown address model | Confirmed 0x80000000 for ALL ECUs | Saves weeks of guessing |
 | Unknown checksum format | Both MEVD17.2 and TC298 fully decoded | Can fix checksums correctly |
 | Unknown compression | NRV2B implemented, level 5, UCL v1.01 | Compression integrated into flash pipeline |
-| Unknown security access | CRC-32 LFSR confirmed identical | apex's algo is correct |
+| Unknown security access | MG1 supplier RSA chain + key table recovered from IL | Supplier path is verified; programming paths still need hardware |
 | Unknown cal_start method | Two working extraction methods | Can determine cal_start from any ROM |
 | Unknown MPC5777M model | Same virtual address, 7.5 MB PFlash | No special handling needed |
 | Unknown XDF addresses | Raw file offsets, +0x80000000 | All 46+ options use XDF-backed resolvers |
@@ -183,7 +183,7 @@ Now the only unknowns are things that **require a car** to test.
 | Write type detection | Yes | **Done** (`detect_write_type()`) | -- |
 | Backup/restore | Yes | **Done** | Hardware test |
 | ENET/WiFi transport | Yes | **Done** | Hardware test |
-| Security access | Yes | **Done**, verified correct | Hardware test |
+| Security access | Yes | **Partial** (MG1 supplier verified, other paths pending) | Hardware test + routing integration |
 | Checksum correction | Yes | **Done**, both formats | -- |
 | NRV2B compression | Yes | **Done** | -- |
 | Flash options (46+) | Yes | **Done** (XDF-backed resolvers) | -- |

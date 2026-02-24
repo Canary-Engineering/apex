@@ -29,6 +29,11 @@ The `UdsClient` tracks the last session requested (`current_session()`), but it 
 
 Seed length is determined by the selected algorithm (`key_derivation.algorithm().seed_length()`).
 
+Some derivations can add request payload bytes via `KeyDerivation::request_seed_payload()`.
+Example: MG1 supplier-level (`0x11/0x12`) appends a 4-byte tester ID, so the seed request is:
+
+- `[0x27, 0x11, tester_id[0], tester_id[1], tester_id[2], tester_id[3]]`
+
 ## Download / Upload (0x34 / 0x35)
 
 This repo uses the ISO 14229-1 framing:
@@ -146,4 +151,3 @@ Every UDS response is now validated for:
 
 - `SoftwareVersion` corrected from 0xF195 to 0xF189
 - `CalibrationId` corrected from 0xF197 to 0xF194
-

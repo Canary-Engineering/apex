@@ -45,6 +45,9 @@ The flow below is the exact ordering enforced by integration tests using a scrip
 3. Session + security:
    - Enter programming session (`0x10 0x02`).
    - Perform security access (`0x27`) using the selected seed/key algorithm.
+   - Current safe flash path uses programming-level access (`0x01/0x02`). A verified
+     MG1 supplier-level RSA path (`0x11/0x12`) exists in `apex-uds`, but is not yet
+     the default in `flash_ecu` pending BTLD-ID sourcing/routing.
 4. Patch pipeline:
    - If `FlashConfig.options` is not empty, call `patch::apply_options(...)`.
    - Note: all options currently stub as `OptionPatchNotImplemented`.
