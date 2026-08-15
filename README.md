@@ -1,13 +1,11 @@
 # Canary Apex
 
-![Status: UNTESTED](https://img.shields.io/badge/status-UNTESTED-red)
+![Status: PARTIALLY VALIDATED](https://img.shields.io/badge/status-partially_validated-yellow)
 
 > [!WARNING]
-> **Untested on real vehicles/ECUs.**
-> This project has not been validated end-to-end on a real DME/TCU or adapter hardware. It may misbehave in ways that can **brick an ECU**, immobilize a vehicle, or cause mechanical damage.
-> Use the mock test suite only until you have dedicated hardware-in-the-loop validation, stable power supply, and a recovery plan.
+> Only one configuration has actually been run against real hardware: a 2019 BMW 440i xDrive Gran Coupe (B58, MG1CS003 DME) over WiFi/HSFZ, bench-unlocked, backup + calibration-only flash. Everything outside that combination (other engines, other DME variants, KWP2000, bootloader writes, unlock/re-lock) is still only covered by the mock test suite. Flashing an ECU can brick it or leave a car unable to start. Don't run this against a car you can't afford to have towed.
 
-**Canary Apex** is an open-source **vehicle ECU toolkit** for BMW engines: flash, backup, monitor, and validate tunes.
+**Canary Apex** is a vehicle ECU toolkit for BMW engines: flash, backup, monitor, and validate tunes.
 
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 
@@ -116,7 +114,7 @@ cargo run -p apex-adapter --example wifi_read_ecu_id
 `apex-common::multimap` provides `MapSlot`, `MapSwitchRequest`, `MultiMapCapability`, and `multimap_capability(engine_family)`. Runtime map switching uses UDS RoutineControl (0x31): `UdsClient::start_routine(routine_id, params)` (e.g. one byte = active map index). Steering wheel button and cruise-control mapswitching is supported via the `WheelControl` option. Routine IDs are ROM-specific; see `apex_uds::routine::ROUTINE_ID_SET_ACTIVE_MAP` as placeholder.
 
 **Tune file format (from RE)**
-Reverse engineering the flasher APK revealed that **tune files are raw calibration BIN data:** there is no custom container header or magic bytes. A `.bin` tune file is simply the calibration region bytes (e.g. 192 KB for B58 MG1).
+Reverse engineering the flasher APK revealed that **tune files are raw calibration BIN data**: there's no custom container header or magic bytes. A `.bin` tune file is simply the calibration region bytes (e.g. 192 KB for B58 MG1).
 
 Validation (matching the flasher's behavior):
 1. **WRONG_BINSIZE:** file size must exactly match the ECU calibration region size.
@@ -124,12 +122,12 @@ Validation (matching the flasher's behavior):
 3. **VIN_MISMATCH:** VIN embedded at ROM-specific offset must match the target vehicle.
 
 Additional findings:
-- **Transfer compression**: UCL NRV2B-99 (`libNRVcomp.so`) compresses data during OBD transfer: the `.bin` files on disk are NOT compressed.
+- **Transfer compression**: UCL NRV2B-99 (`libNRVcomp.so`) compresses data during OBD transfer; the `.bin` files on disk are NOT compressed.
 - **OTS map signing**: Off-the-shelf maps have RSA signatures; custom/tuner maps do not.
 - **Write types**: Full (program+cal), Long, Map (cal-only), StockMap, StockEraseUnlock, StockKeepUnlock.
 
 Supported parse paths in `apex-tune-format`:
-- **APEX container**: Our own format: magic "APEX", version, engine byte, size, CRC-32, payload. Use `parse_tune` / `build_apex_tune`.
+- **APEX container**: Our own format (magic "APEX", version, engine byte, size, CRC-32, payload). Use `parse_tune` / `build_apex_tune`.
 - **Raw calibration**: Headerless `.bin` (the standard tune file format). Use `parse_tune_raw(data, engine_family)`.
 - **VIN extraction/validation**: `extract_vin(cal, offset)`, `validate_vin(cal, offset, expected_vin)`.
 
@@ -154,6 +152,8 @@ Supported parse paths in `apex-tune-format`:
 ---
 
 ## B58 Gen1 (MG1) flash readiness
+
+Confirmed working on a bench-unlocked 2019 440i xDrive Gran Coupe (B58, MG1CS003, WiFi/HSFZ): backup, restore, and a calibration-only flash all completed and verified against the read-back CRC. That's one car, one ECU, one flash. It tells you the path works, not that every B58 Gen1 unit will behave the same way.
 
 The stack is in place for **bench-unlocked** B58 Gen1 ECUs (Bosch **MG1**):
 
@@ -198,11 +198,11 @@ If you want unlock/re-lock/bootloader install flows (as exposed by commercial ap
 
 | Engine | ECU type | Protocol | Notes |
 |--------|----------|----------|--------|
-| B58 | MG1 | UDS | Bench unlock required |
+| B58 (Gen1) | MG1CS003 | UDS | Bench unlock required. Tested on a 2019 440i xDrive Gran Coupe: backup/restore/cal-only flash confirmed |
 | N54 | MSD80/81 | KWP2000 | Planned (KWP2000-on-CAN not implemented yet) |
 | N55, S55 | MEVD17.2 | UDS | Programming seed/key still pending hardware verification |
-| S58 | MD1 | UDS | Bench unlock required |
-| B48 Gen2, S63, N13 | MG1 / MEVD17.2 | UDS | As per ECU type |
+| S58 | MD1 | UDS | Bench unlock required, untested |
+| B48 Gen2, S63, N13 | MG1 / MEVD17.2 | UDS | As per ECU type, untested |
 
 ---
 
