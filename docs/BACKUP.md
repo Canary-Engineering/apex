@@ -27,6 +27,43 @@ Notes:
 
 - `create_backup` does not currently enter a programming/extended session or run security access itself (it takes `&UdsClient`, not `&mut UdsClient`). If your ECU requires a specific session for upload, the caller must enter that session before calling `create_backup`.
 
+## Full-flash backup (`create_full_backup`)
+
+`create_full_backup(uds, ecu_id, progress)` reads the **entire flash extent**
+(bootloader + program + calibration), from flash offset 0 to the end of flash:
+
+- Uses the same RequestUpload (0x35) / TransferData (0x36) / RequestTransferExit
+  (0x37) flow as `create_backup` (shared internal `read_region` helper), but the
+  region is `PFLASH_BASE .. PFLASH_BASE + map.flash_size`.
+- Takes the extent from the static per-ECU memory map, so it does **not** require
+  the ROM to be in the ROM DB — it works on an unrecognised MG1/MD1 ROM (unlike
+  `create_backup`, which needs the per-ROM `cal_start` and rejects unknown MG1/MD1).
+- The protected (bootloader/program) region is only readable if the ECU grants
+  the upload; on a locked ECU `RequestUpload` may be refused.
+
+The result carries `scope = BackupScope::FullFlash`. This is a forensic / recovery
+image, **not** a tune: `restore_stock` refuses a `FullFlash` backup, because writing
+a full image back through the calibration flash path is unsupported and unsafe.
+`create_backup` sets `scope = BackupScope::Calibration` (the serde default, so older
+JSON deserializes correctly).
+
+### CLI example
+
+`crates/apex-adapter/examples/dump_ecu.rs` is a runnable, read-only dump tool over
+ENET/HSFZ (connect → programming session → zero-seed "assume-unlocked" security
+access → upload → write `.bin`). It never writes to the ECU.
+
+```text
+cargo run -p apex-adapter --example dump_ecu -- \
+    <ecu-ip> --family <b58|n54|n55|s55|s58|s63|n13|b48> \
+    [--full | --cal] [--out <path>] [--port <n>] [--dme-addr <hex>] [--no-unlock]
+
+# Full dump of a B58 over the MHD/ENET Wi-Fi gateway:
+cargo run -p apex-adapter --example dump_ecu -- 192.168.4.1 --family b58 --full
+```
+
+Run the `probe_mg1_seed` example first to confirm the ECU's lock state before a dump.
+
 ## Restore (`restore_stock`)
 
 `restore_stock(uds_mut, backup, unlock_type, progress)` is a thin wrapper around the flash flow:

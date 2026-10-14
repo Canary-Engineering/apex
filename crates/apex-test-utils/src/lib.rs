@@ -480,6 +480,28 @@ pub fn script_successful_backup(mock: &MockTransport, engine_family: EngineFamil
     mock.push_ok(&[0x77]);
 }
 
+/// Script a successful **full-flash** upload (RequestUpload + N TransferData +
+/// RequestTransferExit) covering the entire flash extent for the given family.
+pub fn script_successful_full_backup(mock: &MockTransport, engine_family: EngineFamily) {
+    let ecu_type = EcuType::from_engine_family(engine_family);
+    let map = ecu_type.memory_map();
+    let transfer_size = map.transfer_size as usize;
+    let total_blocks = (map.flash_size as usize).div_ceil(transfer_size);
+
+    // RequestUpload positive response
+    let max_block_len = transfer_size + 2; // SID + block counter
+    mock.push_ok(&[0x75, 0x20, (max_block_len >> 8) as u8, max_block_len as u8]);
+    // TransferData blocks (read) — each returns correct block counter + data
+    for i in 0..total_blocks {
+        let block_counter = ((i + 1) % 256) as u8;
+        let mut resp = vec![0x76, block_counter];
+        resp.extend(vec![0xAB; transfer_size]);
+        mock.push_response(Ok(Bytes::from(resp)));
+    }
+    // RequestTransferExit
+    mock.push_ok(&[0x77]);
+}
+
 // ---------------------------------------------------------------------------
 // TestProgressCallback
 // ---------------------------------------------------------------------------

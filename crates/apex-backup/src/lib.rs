@@ -24,17 +24,39 @@ use serde::{Deserialize, Serialize};
 ///
 /// Use [`has_data()`](Self::has_data) to check whether the backup contains
 /// actual calibration bytes before attempting a restore.
+/// What region of ECU flash a backup covers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum BackupScope {
+    /// Calibration (tune) area only — the writable region above `cal_start`.
+    /// This is the default and what [`create_backup`] produces; it is what a
+    /// stock-restore / tune-flash expects.
+    #[default]
+    Calibration,
+    /// A full-flash image: the entire flash extent from offset 0 (bootloader +
+    /// program + calibration). Produced by [`create_full_backup`]. Useful as a
+    /// forensic snapshot and for recovery, but it is **not** a tune and must
+    /// not be written back through the calibration flash path.
+    FullFlash,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EcuBackup {
     /// The ECU this backup was taken from.
     pub ecu_id: EcuId,
     /// When the backup was created.
     pub created_at: chrono::DateTime<Utc>,
+    /// Which region of flash this backup covers.
+    ///
+    /// Defaults to [`BackupScope::Calibration`] so backups written by older
+    /// versions (and JSON without this field) deserialize correctly.
+    #[serde(default)]
+    pub scope: BackupScope,
     /// CRC32 checksum of the raw backup data.
     pub checksum: u32,
     /// Size of the backup data in bytes.
     pub size: u32,
-    /// Raw backup data (calibration area bytes).
+    /// Raw backup data (calibration area bytes, or the full flash image when
+    /// [`scope`](Self::scope) is [`BackupScope::FullFlash`]).
     ///
     /// Excluded from JSON serialization. When loading from JSON, this will
     /// be empty — the raw data must be loaded separately and attached.
@@ -112,6 +134,94 @@ pub async fn create_backup<T: Transport>(
         .calibration_sector()
         .ok_or_else(|| CanaryError::Internal("no calibration sector".into()))?;
 
+    let uds_addr = PFLASH_BASE
+        .checked_add(cal.start)
+        .ok_or_else(|| CanaryError::Internal("PFLASH address overflow".into()))?;
+
+    let data = read_region(
+        uds,
+        uds_addr,
+        cal.size,
+        map.transfer_size as usize,
+        cal.start,
+        progress,
+    )
+    .await?;
+
+    Ok(EcuBackup {
+        ecu_id: ecu_id.clone(),
+        created_at: Utc::now(),
+        scope: BackupScope::Calibration,
+        checksum: apex_tune_format::crc32(&data),
+        size: data.len() as u32,
+        data,
+    })
+}
+
+/// Read a complete **full-flash** image from the ECU (bootloader + program +
+/// calibration), from flash offset 0 to the end of the flash extent.
+///
+/// Unlike [`create_backup`], this does **not** require the ROM to be present in
+/// the ROM database: the full extent comes from the static per-ECU memory map,
+/// so it works even on an unrecognised MG1/MD1 ROM. The protected (bootloader /
+/// program) region is only readable if the ECU grants the upload — on a locked
+/// ECU `RequestUpload (0x35)` may be refused, which surfaces as an error.
+///
+/// The result has [`BackupScope::FullFlash`]; it is a forensic / recovery image
+/// and must not be written back through [`restore_stock`] (the calibration
+/// flash path), which will refuse it.
+pub async fn create_full_backup<T: Transport>(
+    uds: &apex_uds::UdsClient<T>,
+    ecu_id: &EcuId,
+    progress: Option<&dyn ProgressCallback>,
+) -> Result<EcuBackup, CanaryError> {
+    let ecu_type = EcuType::from_engine_family(ecu_id.engine_family);
+    // Prefer the ROM-specific map when known (it carries the exact extent), but
+    // fall back to the static per-ECU map — a full dump does not need cal_start.
+    let map = apex_common::rom_lookup(ecu_id)
+        .map(|rom| rom.memory_map)
+        .unwrap_or_else(|| ecu_type.memory_map());
+
+    let flash_size = map.flash_size;
+    if flash_size == 0 {
+        return Err(CanaryError::Internal("memory map flash_size is 0".into()));
+    }
+
+    // Full image starts at flash offset 0 → UDS address = PFLASH_BASE.
+    let data = read_region(
+        uds,
+        PFLASH_BASE,
+        flash_size,
+        map.transfer_size as usize,
+        0,
+        progress,
+    )
+    .await?;
+
+    Ok(EcuBackup {
+        ecu_id: ecu_id.clone(),
+        created_at: Utc::now(),
+        scope: BackupScope::FullFlash,
+        checksum: apex_tune_format::crc32(&data),
+        size: data.len() as u32,
+        data,
+    })
+}
+
+/// Read `size` bytes starting at UDS address `uds_addr` via RequestUpload
+/// (0x35) + repeated TransferData (0x36), then RequestTransferExit (0x37).
+///
+/// `transfer_size` is our map's known-safe max payload; it is clamped to the
+/// ECU's negotiated `maxNumberOfBlockLength`. `region_start` is the flash
+/// offset used only for error reporting.
+async fn read_region<T: Transport>(
+    uds: &apex_uds::UdsClient<T>,
+    uds_addr: u32,
+    size: u32,
+    transfer_size: usize,
+    region_start: u32,
+    progress: Option<&dyn ProgressCallback>,
+) -> Result<Vec<u8>, CanaryError> {
     if let Some(cb) = progress {
         cb.on_progress(ProgressEvent {
             phase: ProgressPhase::Reading,
@@ -121,19 +231,18 @@ pub async fn create_backup<T: Transport>(
         });
     }
 
-    let uds_addr = PFLASH_BASE.checked_add(cal.start).ok_or_else(|| CanaryError::Internal("PFLASH address overflow".into()))?;
-    let ecu_max_payload = uds.request_upload(uds_addr, cal.size).await?;
+    let ecu_max_payload = uds.request_upload(uds_addr, size).await?;
 
     // Clamp to our map's known-safe transfer size.
-    let transfer_size = (map.transfer_size as usize).min(ecu_max_payload);
+    let transfer_size = transfer_size.min(ecu_max_payload);
     if transfer_size == 0 {
         return Err(CanaryError::Internal(
             "negotiated transfer size is 0".into(),
         ));
     }
-    let total_blocks = (cal.size as usize).div_ceil(transfer_size);
-    let mut data = Vec::with_capacity(cal.size as usize);
-    let mut remaining = cal.size as usize;
+    let total_blocks = (size as usize).div_ceil(transfer_size);
+    let mut data = Vec::with_capacity(size as usize);
+    let mut remaining = size as usize;
 
     for i in 0..total_blocks {
         if let Some(cb) = progress {
@@ -155,10 +264,10 @@ pub async fn create_backup<T: Transport>(
     uds.request_transfer_exit().await?;
 
     // Verify that we received the expected amount of data.
-    let expected_size = cal.size as usize;
+    let expected_size = size as usize;
     if data.len() != expected_size {
         return Err(CanaryError::BackupReadFailed {
-            address: cal.start,
+            address: region_start,
             reason: format!(
                 "backup incomplete: expected {} bytes, received {} bytes",
                 expected_size,
@@ -166,8 +275,6 @@ pub async fn create_backup<T: Transport>(
             ),
         });
     }
-
-    let checksum = apex_tune_format::crc32(&data);
 
     if let Some(cb) = progress {
         cb.on_progress(ProgressEvent {
@@ -178,13 +285,7 @@ pub async fn create_backup<T: Transport>(
         });
     }
 
-    Ok(EcuBackup {
-        ecu_id: ecu_id.clone(),
-        created_at: Utc::now(),
-        checksum,
-        size: data.len() as u32,
-        data,
-    })
+    Ok(data)
 }
 
 /// Restore a stock backup to the ECU.
@@ -200,6 +301,14 @@ pub async fn restore_stock<T: Transport>(
         return Err(CanaryError::InvalidTuneFile {
             reason: "backup data is empty — cannot restore an empty backup. \
                      The backup file may have been corrupted or improperly deserialized."
+                .into(),
+        });
+    }
+    if backup.scope == BackupScope::FullFlash {
+        return Err(CanaryError::InvalidTuneFile {
+            reason: "this is a full-flash image (bootloader + program + calibration), \
+                     not a calibration backup. Restoring it through the calibration \
+                     flash path is unsupported and unsafe."
                 .into(),
         });
     }
@@ -234,7 +343,8 @@ mod tests {
     use super::*;
     use apex_common::EngineFamily;
     use apex_test_utils::{
-        script_successful_backup, test_ecu_id, MockTransport, TestProgressCallback,
+        script_successful_backup, script_successful_full_backup, test_ecu_id, MockTransport,
+        TestProgressCallback,
     };
     use apex_uds::UdsClient;
 
@@ -268,6 +378,49 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn create_full_backup_reads_whole_extent() {
+        let mock = MockTransport::new();
+        script_successful_full_backup(&mock, EngineFamily::N55);
+
+        let uds = UdsClient::new(mock.clone());
+        let ecu_id = test_ecu_id(EngineFamily::N55);
+
+        let backup = create_full_backup(&uds, &ecu_id, None).await.unwrap();
+        assert_eq!(backup.scope, BackupScope::FullFlash);
+
+        // Full image covers the entire static flash extent.
+        let map = EcuType::from_engine_family(EngineFamily::N55).memory_map();
+        assert_eq!(backup.size, map.flash_size);
+        assert_eq!(backup.data.len() as u32, map.flash_size);
+        assert_eq!(backup.checksum, apex_tune_format::crc32(&backup.data));
+
+        // First RequestUpload must target PFLASH_BASE (flash offset 0).
+        // Layout: [0x35][DataFormatId 0x00][0x44][4-byte BE address][4-byte BE size].
+        let reqs = mock.requests();
+        assert_eq!(reqs[0][0], 0x35);
+        assert_eq!(&reqs[0][3..7], &PFLASH_BASE.to_be_bytes());
+        assert_eq!(&reqs[0][7..11], &map.flash_size.to_be_bytes());
+    }
+
+    #[tokio::test]
+    async fn restore_rejects_full_flash_image() {
+        let backup = EcuBackup {
+            ecu_id: test_ecu_id(EngineFamily::B58),
+            created_at: Utc::now(),
+            scope: BackupScope::FullFlash,
+            checksum: 0,
+            size: 4,
+            data: vec![0x01, 0x02, 0x03, 0x04],
+        };
+        let mock = MockTransport::new();
+        let mut uds = UdsClient::new(mock);
+        let err = restore_stock(&mut uds, &backup, None, None)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("full-flash image"), "got: {err}");
+    }
+
+    #[tokio::test]
     async fn create_backup_happy_path_n55() {
         let mock = MockTransport::new();
         script_successful_backup(&mock, EngineFamily::N55);
@@ -285,6 +438,7 @@ mod tests {
         let backup = EcuBackup {
             ecu_id: test_ecu_id(EngineFamily::B58),
             created_at: Utc::now(),
+            scope: BackupScope::Calibration,
             checksum: 0xDEADBEEF,
             size: 196608,
             data: vec![0xAB; 100], // skipped by serde

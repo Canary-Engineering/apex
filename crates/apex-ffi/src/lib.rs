@@ -1811,6 +1811,7 @@ pub unsafe extern "C" fn apex_flash_to_stock(session: *mut ApexSession) -> i32 {
         let backup = apex_backup::EcuBackup {
             ecu_id,
             created_at: chrono::Utc::now(),
+            scope: apex_backup::BackupScope::Calibration,
             checksum: apex_tune_format::crc32(&backup_data),
             size: backup_data.len() as u32,
             data: backup_data,
