@@ -2,6 +2,19 @@
 
 This file documents the calibration-area backup flow and restore-to-stock behavior.
 
+> **Cross-tool reality (RE, 2026-10-14).** Neither MHD nor Bootmod3 is shown to
+> back up by reading the whole flash over UDS `RequestUpload (0x35)`. BM3's
+> `libgojni.so` evidences reading **DID + RAM channels + cal state**
+> (`getCalState`, `/pushcalibdata`, "RAM Memory dumps complete") from the car,
+> and sourcing stock/base ROM from its **licensed backend keyed to software-ID /
+> VIN** (one-time full flash from the account, map locked to VIN). MHD's stock-ROM
+> DB is likewise an encrypted backend blob. **Whether a BMW DME honors a `0x35`
+> upload-read at all is still the top unproven hardware item** (see
+> `RESEARCH_STATUS.md`: "RequestUpload probe — NOT DONE"). apex's `create_backup`
+> / `create_full_backup` assume that `0x35` read works; validate it with a
+> read-only probe before relying on it, and expect bootloader/program regions may
+> be unreadable over OBD. Details: `dev/bootmod3/BOOTMOD3_READ_FLOW_RE.md`.
+
 ## Backup (`create_backup`)
 
 `create_backup(uds, ecu_id, progress)` reads the calibration sector determined by the ECU memory map:
