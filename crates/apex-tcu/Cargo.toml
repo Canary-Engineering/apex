@@ -1,0 +1,23 @@
+[package]
+name = "apex-tcu"
+description = "BMW transmission (ZF/Aisin/DKG) tuning over the EGS/VGS module — feature model, checksum, and flash flow"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+apex-common.workspace = true
+apex-transport.workspace = true
+apex-uds.workspace = true
+tokio.workspace = true
+thiserror.workspace = true
+bytes.workspace = true
+tracing.workspace = true
+serde.workspace = true
+
+[dev-dependencies]
+tokio-test.workspace = true
+apex-test-utils.workspace = true
+tokio = { workspace = true, features = ["macros", "rt"] }
