@@ -125,7 +125,7 @@ passing, 0 warnings). One blocker remains:
 
 | Category | Hours | Notes |
 |----------|-------|-------|
-| KWP2000 implementation (N54) | 60-80 | Protocol client, session mgmt, transfer |
+| KWP2000 bench validation (N54) | 10-20 | Client done; verify wire behavior + MSD80 seed/key on hardware |
 | Bootloader patching | 40-60 | Unlock detection, patch application |
 | MultiMap RAM addresses | 20-30 | Requires RE of DME-side code |
 | Hardware validation | 20-40 | Real ECU testing, edge case discovery |
@@ -160,8 +160,12 @@ Now the only unknowns are things that **require a car** to test.
    end-to-end. This will either confirm everything works or reveal the
    remaining gaps. This is the single highest-value task.
 
-2. **KWP2000 implementation** -- N54 MSD80/MSD81 support. Types and
-   constants are defined; the full protocol client needs implementation.
+2. **KWP2000 bench validation** -- N54 MSD80/MSD81. `Kwp2000Client`
+   is implemented (session mgmt, 0x27 security access reusing the shared
+   `KeyDerivation` trait, 0x34/0x36/0x37 download with block-counter
+   tracking, 0x23 memory read, routines) and unit-tested against a mock
+   transport. Remaining: verify the wire behavior against a real DME and
+   confirm the MSD80 XOR seed/key constants.
 
 3. **MultiMap RAM addresses** -- resolve the placeholder 0x00000000
    addresses for the live adjustment system. Requires bench RE with
@@ -190,7 +194,7 @@ Now the only unknowns are things that **require a car** to test.
 | OBD unlock/bootloader | Yes | **Partial** (read/validate done, patch logic missing) | 40-60 hrs |
 | MultiMap composition | Yes | **Done** (`compose_multimap()`) | OTS catalog lives in app layer |
 | MultiMap/live switching | Yes | **Partial** (executor done, RAM addresses placeholder) | 20-30 hrs RE |
-| KWP2000 (N54) | Yes | **Stubbed** (types + constants, no client) | 60-80 hrs |
+| KWP2000 (N54) | Yes | **Done** (client: session, security access, download/transfer, memory read, routines; untested on hardware) | Hardware test |
 | Data logging | Yes | **Done** (DID + RAM, CSV, .canarylog, units, alerts) | -- |
 | DTC management | Yes | **Done** (read/clear + code history) | -- |
 | Diagnostics (DmeInfo) | Yes | **Done** (battery, flash counter, OBD readiness) | -- |

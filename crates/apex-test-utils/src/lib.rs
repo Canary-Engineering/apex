@@ -249,6 +249,21 @@ pub fn script_successful_flash(mock: &MockTransport, engine_family: EngineFamily
     script_successful_flash_for_write(mock, engine_family, WriteType::Map);
 }
 
+/// Script the SecurityAccess (0x27) exchange for a flash, matching how
+/// `flash_ecu` routes it. MG1/MD1 use supplier-level (0x11/0x12) and the
+/// already-unlocked path (RequestSeed only, zero seed, no key sent); other
+/// families use programming-level (0x01/0x02) seed+key.
+fn script_security_access(mock: &MockTransport, ecu_type: EcuType) {
+    if matches!(ecu_type, EcuType::Mg1 | EcuType::Md1) {
+        // Supplier-level RequestSeed → all-zero seed = already unlocked.
+        mock.push_ok(&[0x67, 0x11, 0, 0, 0, 0, 0, 0, 0, 0]);
+    } else {
+        // Programming-level RequestSeed (seed) + SendKey (accepted).
+        mock.push_ok(&[0x67, 0x01, 0x12, 0x34, 0x56, 0x78]);
+        mock.push_ok(&[0x67, 0x02]);
+    }
+}
+
 /// Script the mock transport for a successful flash sequence for the requested write type.
 pub fn script_successful_flash_for_write(
     mock: &MockTransport,
@@ -275,10 +290,8 @@ pub fn script_successful_flash_for_write(
     mock.push_nrc(0x22, 0x31);
     // DiagnosticSessionControl positive response (0x50 + sub)
     mock.push_ok(&[0x50, 0x02]);
-    // SecurityAccess RequestSeed positive response (0x67 + sub + seed)
-    mock.push_ok(&[0x67, 0x01, 0x12, 0x34, 0x56, 0x78]);
-    // SecurityAccess SendKey positive response
-    mock.push_ok(&[0x67, 0x02]);
+    // SecurityAccess (0x27), routed by ECU type.
+    script_security_access(mock, ecu_type);
     // Erase memory routine response (RoutineControl positive)
     mock.push_ok(&[0x71, 0x01, 0xFF, 0x00]);
     // RequestDownload positive response (0x74 + length format)
@@ -331,10 +344,8 @@ pub fn script_successful_flash_resume_for_write(
     mock.push_nrc(0x22, 0x31);
     // DiagnosticSessionControl positive response
     mock.push_ok(&[0x50, 0x02]);
-    // SecurityAccess RequestSeed positive response
-    mock.push_ok(&[0x67, 0x01, 0x12, 0x34, 0x56, 0x78]);
-    // SecurityAccess SendKey positive response
-    mock.push_ok(&[0x67, 0x02]);
+    // SecurityAccess (0x27), routed by ECU type.
+    script_security_access(mock, ecu_type);
     // NO erase routine response — erase is skipped on resume
     // RequestDownload positive response
     let max_block_len = transfer_size + 2;
@@ -416,18 +427,24 @@ pub fn expected_flash_trace(
     };
     let total_blocks = (download_size as usize).div_ceil(map.transfer_size as usize);
 
-    let mut steps = vec![
-        "22".to_string(), // pre-flash coding read
-        "10:02".to_string(),
-        "27:01".to_string(),
-        "27:02".to_string(),
+    // MG1/MD1 use supplier-level (0x11) RequestSeed via the already-unlocked
+    // path (no key sent); other families do programming-level (0x01/0x02).
+    let security_steps: Vec<String> = if matches!(ecu_type, EcuType::Mg1 | EcuType::Md1) {
+        vec!["27:11".to_string()]
+    } else {
+        vec!["27:01".to_string(), "27:02".to_string()]
+    };
+
+    let mut steps = vec!["22".to_string(), "10:02".to_string()];
+    steps.extend(security_steps);
+    steps.extend([
         format!(
             "31:01:{:02X}{:02X}",
             (apex_common::ecu_type::routines::ERASE_MEMORY >> 8) as u8,
             apex_common::ecu_type::routines::ERASE_MEMORY as u8
         ),
         format!("34:{uds_addr:08X}:{download_size:08X}"),
-    ];
+    ]);
     for _ in 0..total_blocks {
         steps.push("36".to_string());
     }

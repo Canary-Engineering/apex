@@ -327,6 +327,100 @@ impl<T: Transport> UdsClient<T> {
         Ok(())
     }
 
+    /// Perform SecurityAccess (0x27) against an ECU assumed to be **already
+    /// unlocked**, without computing or sending a key.
+    ///
+    /// This is for ECUs whose bootloader already grants access without the
+    /// manufacturer's secret seed/key material — e.g. early MG1 bootloaders
+    /// that do not enforce RSA, and MG1 ECUs already unlocked by bench
+    /// (FEMTO) or OBD tooling (MHD Unlocker). Such ECUs answer `RequestSeed`
+    /// with an all-zero seed (or no seed), which means "already unlocked".
+    ///
+    /// It sends only `RequestSeed` (optionally with a tester-id `payload`,
+    /// required at supplier level) and:
+    ///
+    /// - returns `Ok(())` if the ECU reports an open state (zero/absent seed);
+    /// - returns an error if the ECU returns a **non-zero** seed, because that
+    ///   means the ECU is still locked and apex cannot open it without either
+    ///   a supplier key (see [`security_access`](Self::security_access)) or an
+    ///   external unlock. apex does not implement bootloader unlock bypasses.
+    ///
+    /// This never sends a derived key, so it cannot lock out an ECU with a
+    /// wrong-key attempt.
+    pub async fn security_access_assume_unlocked(
+        &self,
+        level: security_access::SecurityLevel,
+        payload: Option<&[u8]>,
+    ) -> Result<(), CanaryError> {
+        let seed_sub = level.request_seed_sub();
+        let mut req = vec![0x27u8, seed_sub];
+        if let Some(p) = payload {
+            req.extend_from_slice(p);
+        }
+        let resp = self.send_request(&req).await?;
+        if resp.len() < 2 || resp[0] != 0x67 {
+            return Err(CanaryError::Internal(format!(
+                "unexpected SecurityAccess seed response: expected SID 0x67, got {:02X?}",
+                resp.first()
+            )));
+        }
+        if resp[1] != seed_sub {
+            return Err(CanaryError::Internal(format!(
+                "SecurityAccess seed sub-function mismatch: expected 0x{:02X}, got 0x{:02X}",
+                seed_sub, resp[1]
+            )));
+        }
+        // Seed is everything after [SID, sub]. No seed, or an all-zero seed,
+        // means the ECU is already unlocked.
+        let seed = &resp[2..];
+        if seed.is_empty() || seed.iter().all(|&b| b == 0) {
+            tracing::info!("SecurityAccess (assume-unlocked): ECU reports open (zero seed)");
+            return Ok(());
+        }
+        Err(CanaryError::Internal(format!(
+            "ECU returned a non-zero security-access seed ({} bytes): it is locked. \
+             Already-unlocked ECUs (early bootloader, FEMTO/bench, or MHD-unlocked) \
+             return a zero seed. apex does not perform bootloader unlock bypasses; \
+             to flash a locked ECU, unlock it externally first, or supply a supplier \
+             key table (APEX_MG1_L3_KEY_TABLE_PATH) if you legitimately hold one.",
+            seed.len()
+        )))
+    }
+
+    /// Read-only probe: send SecurityAccess `RequestSeed` (0x27 `<seed_sub>`)
+    /// with an optional tester-id `payload` and return the raw seed bytes.
+    ///
+    /// This **only** reads — it never derives or sends a key, never changes a
+    /// session beyond what the caller set up, and never writes to the ECU. It
+    /// is safe to run on any ECU to inspect its lock state before a flash: an
+    /// all-zero seed means the ECU is already unlocked (no key needed), a
+    /// non-zero seed means it is locked.
+    pub async fn request_security_seed(
+        &self,
+        level: security_access::SecurityLevel,
+        payload: Option<&[u8]>,
+    ) -> Result<Bytes, CanaryError> {
+        let seed_sub = level.request_seed_sub();
+        let mut req = vec![0x27u8, seed_sub];
+        if let Some(p) = payload {
+            req.extend_from_slice(p);
+        }
+        let resp = self.send_request(&req).await?;
+        if resp.len() < 2 || resp[0] != 0x67 {
+            return Err(CanaryError::Internal(format!(
+                "unexpected SecurityAccess seed response: expected SID 0x67, got {:02X?}",
+                resp.first()
+            )));
+        }
+        if resp[1] != seed_sub {
+            return Err(CanaryError::Internal(format!(
+                "SecurityAccess seed sub-function mismatch: expected 0x{:02X}, got 0x{:02X}",
+                seed_sub, resp[1]
+            )));
+        }
+        Ok(resp.slice(2..))
+    }
+
     /// Request download (write): prepare ECU to receive data at address.
     pub async fn request_download(
         &self,
@@ -1200,6 +1294,83 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn assume_unlocked_zero_seed_succeeds_and_sends_no_key() {
+        let mock = MockTransport::new();
+        // Supplier-level RequestSeed → all-zero 8-byte seed = already unlocked.
+        mock.push_ok(&[0x67, 0x11, 0, 0, 0, 0, 0, 0, 0, 0]);
+
+        let client = UdsClient::new(mock.clone());
+        client
+            .security_access_assume_unlocked(
+                crate::security_access::SecurityLevel::Supplier,
+                Some(&[0xFF, 0xFF, 0xFF, 0xFF]),
+            )
+            .await
+            .unwrap();
+
+        let reqs = mock.requests();
+        // Exactly one request (RequestSeed); no key is ever sent.
+        assert_eq!(reqs.len(), 1);
+        assert_eq!(&reqs[0][..2], &[0x27, 0x11]);
+        assert_eq!(&reqs[0][2..], &[0xFF, 0xFF, 0xFF, 0xFF]);
+    }
+
+    #[tokio::test]
+    async fn request_security_seed_returns_raw_seed_only() {
+        let mock = MockTransport::new();
+        mock.push_ok(&[0x67, 0x11, 0xDE, 0xAD, 0xBE, 0xEF, 0x00, 0x11, 0x22, 0x33]);
+        let client = UdsClient::new(mock.clone());
+        let seed = client
+            .request_security_seed(
+                crate::security_access::SecurityLevel::Supplier,
+                Some(&[0xFF, 0xFF, 0xFF, 0xFF]),
+            )
+            .await
+            .unwrap();
+        assert_eq!(&seed[..], &[0xDE, 0xAD, 0xBE, 0xEF, 0x00, 0x11, 0x22, 0x33]);
+        // Read-only: exactly one request, no key follows.
+        assert_eq!(mock.request_count(), 1);
+        assert_eq!(&mock.requests()[0][..2], &[0x27, 0x11]);
+    }
+
+    #[tokio::test]
+    async fn assume_unlocked_absent_seed_succeeds() {
+        let mock = MockTransport::new();
+        // Minimal positive response with no seed bytes also means "open".
+        mock.push_ok(&[0x67, 0x11]);
+        let client = UdsClient::new(mock.clone());
+        client
+            .security_access_assume_unlocked(
+                crate::security_access::SecurityLevel::Supplier,
+                Some(&[0xFF, 0xFF, 0xFF, 0xFF]),
+            )
+            .await
+            .unwrap();
+        assert_eq!(client.transport.request_count(), 1);
+    }
+
+    #[tokio::test]
+    async fn assume_unlocked_nonzero_seed_errors_as_locked() {
+        let mock = MockTransport::new();
+        // Non-zero seed = still locked.
+        mock.push_ok(&[0x67, 0x11, 0xAA, 0xBB, 0xCC, 0xDD, 0x01, 0x02, 0x03, 0x04]);
+        let client = UdsClient::new(mock.clone());
+        let err = client
+            .security_access_assume_unlocked(
+                crate::security_access::SecurityLevel::Supplier,
+                Some(&[0xFF, 0xFF, 0xFF, 0xFF]),
+            )
+            .await
+            .unwrap_err();
+        match err {
+            CanaryError::Internal(m) => assert!(m.contains("locked"), "msg: {m}"),
+            other => panic!("expected Internal(locked), got {other:?}"),
+        }
+        // No key was sent — only the RequestSeed.
+        assert_eq!(client.transport.request_count(), 1);
+    }
+
+    #[tokio::test]
     async fn security_access_supplier_includes_tester_id_payload() {
         let mock = MockTransport::new();
         let seed = [0x01u8, 0x23, 0x45, 0x67, 0x89, 0xAB, 0xCD, 0xEF];
@@ -1211,12 +1382,28 @@ mod tests {
         mock.push_ok(&[0x67, 0x12]);
 
         let client = UdsClient::new(mock.clone());
-        let key_deriv = crate::keys::mg1_supplier_key_derivation(vec![
-            0x00, 0x00, 0x00, 0x03, 0x0F, 0x00, 0x00, 0x00,
-        ]);
+        // Stub derivation: mirrors the MG1 supplier wire flow (4-byte tester-id
+        // payload in RequestSeed, a key in reply) without depending on BMW's
+        // secret L3 key table. This test asserts UDS framing, not the RSA math
+        // (that is covered by `keys::tests::mg1_supplier_derivation_matches_test_vector`).
+        struct StubSupplier;
+        impl crate::security_access::KeyDerivation for StubSupplier {
+            fn derive_key(&self, seed: &[u8]) -> Result<Vec<u8>, CanaryError> {
+                Ok(seed.to_vec())
+            }
+            fn request_seed_payload(&self) -> Option<Vec<u8>> {
+                Some(vec![0xFF, 0xFF, 0xFF, 0xFF])
+            }
+            fn algorithm(&self) -> crate::security_access::SecurityAlgorithm {
+                crate::security_access::SecurityAlgorithm::Mg1SupplierRsa
+            }
+            fn engine_family(&self) -> apex_common::EngineFamily {
+                apex_common::EngineFamily::B58
+            }
+        }
 
         client
-            .security_access(crate::security_access::SecurityLevel::Supplier, &key_deriv)
+            .security_access(crate::security_access::SecurityLevel::Supplier, &StubSupplier)
             .await
             .unwrap();
 

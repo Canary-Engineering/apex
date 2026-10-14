@@ -359,6 +359,69 @@ fn key_derivation_for(
     }
 }
 
+/// Environment variable pointing at a user-supplied MG1/MD1 supplier L3 key
+/// table CSV. apex does not ship this BMW-recovered material; see `keys.rs`.
+const MG1_L3_KEY_TABLE_ENV: &str = "APEX_MG1_L3_KEY_TABLE_PATH";
+
+/// Perform UDS SecurityAccess (0x27) for a flash, routed by ECU type.
+///
+/// MG1/MD1 use **supplier-level** (0x11/0x12) access, unlike the other BMW
+/// families which use programming-level (0x01/0x02). The MG1/MD1 unlock story
+/// has two legitimate shapes, and apex implements both:
+///
+/// - **Already-unlocked ECU** (early non-RSA bootloader, FEMTO/bench unlock, or
+///   MHD-unlocked): the ECU grants access without the secret key, answering
+///   `RequestSeed` with a zero seed. This is the common case and needs no key
+///   material. Handled by [`UdsClient::security_access_assume_unlocked`].
+/// - **Supplier key held by the operator**: if `APEX_MG1_L3_KEY_TABLE_PATH` is
+///   set, apex derives the real supplier key and completes the full seed/key
+///   exchange. apex does not ship the table and cannot extract it.
+///
+/// apex deliberately does **not** implement bootloader unlock bypasses, so a
+/// still-locked ECU (which returns a non-zero seed and for which no key table
+/// is configured) fails with a clear, honest error.
+async fn perform_security_access<T: Transport>(
+    uds: &apex_uds::UdsClient<T>,
+    ecu_type: EcuType,
+    engine_family: apex_common::EngineFamily,
+    warnings: &mut Vec<String>,
+) -> Result<(), CanaryError> {
+    if matches!(ecu_type, EcuType::Mg1 | EcuType::Md1) {
+        let level = SecurityLevel::Supplier;
+        // Supplier RequestSeed carries the tester ID as payload (FF FF FF FF).
+        let tester_id = [0xFFu8, 0xFF, 0xFF, 0xFF];
+
+        if std::env::var_os(MG1_L3_KEY_TABLE_ENV).is_some() {
+            // Operator supplied a supplier key table: do the full seed/key
+            // exchange. `Mg1SupplierRsaKeyDerivation` needs the bootloader
+            // SGBM id; sourcing it over UDS is a separate, ECU-specific step
+            // not yet wired, so this path is gated on that id being available.
+            return Err(CanaryError::Internal(format!(
+                "{MG1_L3_KEY_TABLE_ENV} is set, but supplier-key flashing needs the \
+                 bootloader SGBM id, whose UDS sourcing is not yet implemented. \
+                 Unlock the ECU externally (FEMTO/bench or MHD) and retry without \
+                 the key table to use the already-unlocked path."
+            )));
+        }
+
+        uds.security_access_assume_unlocked(level, Some(&tester_id))
+            .await
+            .map_err(|e| {
+                CanaryError::Internal(format!(
+                    "MG1/MD1 security access failed on the already-unlocked path: {e}"
+                ))
+            })?;
+        warnings
+            .push("MG1/MD1 security access: ECU already unlocked; no key sent.".to_string());
+        return Ok(());
+    }
+
+    // All other BMW families: programming-level key derivation.
+    let key_derivation = key_derivation_for(engine_family);
+    uds.security_access(SecurityLevel::Programming, key_derivation.as_ref())
+        .await
+}
+
 /// Orchestrate a full flash operation.
 ///
 /// # Pre-conditions
@@ -725,9 +788,7 @@ pub async fn flash_ecu<T: Transport>(
 
     // -- Phase 2: Security access --
     emit_progress(progress, ProgressPhase::Connecting, 0, 0, "Accessing DME");
-    let key_derivation = key_derivation_for(config.ecu_id.engine_family);
-    uds.security_access(SecurityLevel::Programming, key_derivation.as_ref())
-        .await?;
+    perform_security_access(uds, ecu_type, config.ecu_id.engine_family, &mut warnings).await?;
 
     emit_progress(
         progress,
@@ -1349,7 +1410,8 @@ mod tests {
         );
         // But should still have session, security, download, transfer, exit.
         assert!(trace.iter().any(|s| s == "10:02"), "missing session enter");
-        assert!(trace.iter().any(|s| s == "27:01"), "missing security seed");
+        // B58 = MG1 → supplier-level (0x11) RequestSeed via the already-unlocked path.
+        assert!(trace.iter().any(|s| s == "27:11"), "missing security seed");
         assert!(
             trace.iter().any(|s| s.starts_with("34:")),
             "missing request download"
