@@ -20,4 +20,5 @@ serde.workspace = true
 [dev-dependencies]
 tokio-test.workspace = true
 apex-test-utils.workspace = true
+apex-adapter.workspace = true
 tokio = { workspace = true, features = ["macros", "rt"] }

@@ -140,6 +140,7 @@ dependencies = [
 name = "apex-tcu"
 version = "0.9.3"
 dependencies = [
+ "apex-adapter",
  "apex-common",
  "apex-test-utils",
  "apex-transport",
