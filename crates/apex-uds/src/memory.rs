@@ -58,6 +58,11 @@ pub const RAM_ACTIVE_MAP_SLOT: u32 = 0xFFFF_FFFF;
 ///
 /// **Placeholder** — real address is ROM-specific.
 /// Values: 0x00 = OEM, 0x01 = force open, 0x02 = force closed.
+///
+/// Bench-unconfirmed **candidate** (N55 / MEVD17.2 `DME861_R1C9J8B3B`):
+/// `AKR_stSollPosExtEgFlap` @ `0x4002518C` (external exhaust-gas flap setpoint
+/// position; see `docs/MHD_PLUS.md` §5). MG1/B58 differs. Keep this as the
+/// placeholder until live capture confirms the write.
 pub const RAM_EXHAUST_FLAP_MODE: u32 = 0xFFFF_FFFF;
 
 /// RAM address for current ethanol content (read-only from CAN ECA).
@@ -83,8 +88,8 @@ pub const RAM_CEL_CONTROL: u32 = 0xFFFF_FFFF;
 ///
 /// Bench-unconfirmed **candidate** (N55 / MEVD17.2 ROM `DME861_R1C9J8B3B`):
 /// `Status_pia_anzeige_rpm_vs` @ `0x50802D54`, 2 bytes — the DME's displayed-RPM
-/// variable the KOMBI reads for the tach needle (see
-/// `dev/MHD/MHD_PLUS_MAPSWITCH_GAUGE.md` §3b). MG1/B58 is a different address
+/// variable the KOMBI reads for the tach needle (see `docs/MHD_PLUS.md` §3b/§5).
+/// MG1/B58 is a different address
 /// space. Keep this as the placeholder until a live capture confirms the write;
 /// the `is_placeholder_address` guard must keep blocking `0xFFFFFFFF`.
 pub const RAM_TACH_OVERRIDE: u32 = 0xFFFF_FFFF;
