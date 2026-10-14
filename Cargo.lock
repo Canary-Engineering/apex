@@ -137,6 +137,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "apex-tcu"
+version = "0.9.3"
+dependencies = [
+ "apex-common",
+ "apex-test-utils",
+ "apex-transport",
+ "apex-uds",
+ "bytes",
+ "serde",
+ "thiserror 2.0.18",
+ "tokio",
+ "tokio-test",
+ "tracing",
+]
+
+[[package]]
 name = "apex-test-utils"
 version = "0.9.3"
 dependencies = [
