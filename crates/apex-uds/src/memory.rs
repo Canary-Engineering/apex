@@ -75,8 +75,18 @@ pub const RAM_CEL_CONTROL: u32 = 0xFFFF_FFFF;
 
 /// RAM address for tachometer needle override.
 ///
+/// Used by the map-switch feature: switching maps jerks the tach needle to a
+/// map-coded RPM as visual confirmation, then restores true engine speed.
+///
 /// **Placeholder** — real address is ROM-specific.
 /// Value: target RPM as a 16-bit value.
+///
+/// Bench-unconfirmed **candidate** (N55 / MEVD17.2 ROM `DME861_R1C9J8B3B`):
+/// `Status_pia_anzeige_rpm_vs` @ `0x50802D54`, 2 bytes — the DME's displayed-RPM
+/// variable the KOMBI reads for the tach needle (see
+/// `dev/MHD/MHD_PLUS_MAPSWITCH_GAUGE.md` §3b). MG1/B58 is a different address
+/// space. Keep this as the placeholder until a live capture confirms the write;
+/// the `is_placeholder_address` guard must keep blocking `0xFFFFFFFF`.
 pub const RAM_TACH_OVERRIDE: u32 = 0xFFFF_FFFF;
 
 /// Sentinel value indicating a placeholder RAM address.
