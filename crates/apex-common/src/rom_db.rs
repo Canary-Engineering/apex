@@ -10,7 +10,8 @@
 //! backup/flash sizing.
 
 use crate::ecu_type::{
-    EcuMemoryMap, MD1_MEMORY_MAP, MEVD172_MEMORY_MAP, MG1CS024_MEMORY_MAP, MG1_MEMORY_MAP,
+    EcuMemoryMap, MD1_MEMORY_MAP, MEVD172_MEMORY_MAP, MG1CS003_MPC5777M_MEMORY_MAP,
+    MG1CS024_MEMORY_MAP, MG1_MEMORY_MAP,
     MSD80_MEMORY_MAP, MSD81_MEMORY_MAP,
 };
 use crate::{EcuId, EcuType, EngineFamily};
@@ -87,18 +88,22 @@ static ROMS: &[RomDefinition] = &[
     },
 
     // =====================================================================
-    // B58 Gen1 — MG1CS003 (MPC5777M or TC298), flash_end=0x910000
+    // B58 Gen1 — MG1CS003 (MPC5777M or TC298)
     // Source: BMW-XDFs/B58gen1/, MHD table (30 ROMs in this extent)
+    //
+    // ROMs with a reference bin in BMW-XDFs/B58gen1/ use the dump-verified
+    // MPC5777M map (7.5 MB, DST at 0x680000); the rest keep the MHD-table
+    // extent until a dump confirms their layout.
     // =====================================================================
-    rom!(B58, "00003076501103", Mg1, MG1_MEMORY_MAP, "B58 Gen1 — XDF verified"),
-    rom!(B58, "00003076501D02", Mg1, MG1_MEMORY_MAP, "B58 Gen1 — XDF verified"),
+    rom!(B58, "00003076501103", Mg1, MG1CS003_MPC5777M_MEMORY_MAP, "B58 Gen1 (MPC5777M) — dump verified"),
+    rom!(B58, "00003076501D02", Mg1, MG1CS003_MPC5777M_MEMORY_MAP, "B58 Gen1 (MPC5777M) — dump verified"),
     rom!(B58, "000030765A3205", Mg1, MG1_MEMORY_MAP, "B58 Gen1 — XDF verified"),
-    rom!(B58, "000030765A3C06", Mg1, MG1_MEMORY_MAP, "B58 Gen1 — XDF verified"),
+    rom!(B58, "000030765A3C06", Mg1, MG1CS003_MPC5777M_MEMORY_MAP, "B58 Gen1 (MPC5777M) — dump verified"),
     rom!(B58, "000030765A5005", Mg1, MG1_MEMORY_MAP, "B58 Gen1 — XDF verified"),
-    rom!(B58, "00003081501102", Mg1, MG1_MEMORY_MAP, "B58 Gen1 — XDF verified"),
-    rom!(B58, "00003081501D04", Mg1, MG1_MEMORY_MAP, "B58 Gen1 — XDF verified"),
+    rom!(B58, "00003081501102", Mg1, MG1CS003_MPC5777M_MEMORY_MAP, "B58 Gen1 (MPC5777M) — dump verified"),
+    rom!(B58, "00003081501D04", Mg1, MG1CS003_MPC5777M_MEMORY_MAP, "B58 Gen1 (MPC5777M) — dump verified"),
     rom!(B58, "00007972000505", Mg1, MG1_MEMORY_MAP, "B58 Gen1 — XDF verified"),
-    rom!(B58, "00007972000705", Mg1, MG1_MEMORY_MAP, "B58 Gen1 — XDF verified"),
+    rom!(B58, "00007972000705", Mg1, MG1CS003_MPC5777M_MEMORY_MAP, "B58 Gen1 (MPC5777M) — dump verified"),
 
     // =====================================================================
     // B58 Gen2 — MG1CS024 (TC298), flash_end=0x1C40000
@@ -277,6 +282,13 @@ mod tests {
         assert!(r.is_some(), "B58 Gen1 ROM not found");
         let r = r.unwrap();
         assert_eq!(r.ecu_type, EcuType::Mg1);
+        assert_eq!(r.memory_map.flash_size, 0x78_0000);
+        assert_eq!(r.memory_map.calibration_sector().unwrap().start, 0x68_0000);
+    }
+
+    #[test]
+    fn b58_gen1_without_dump_keeps_mhd_extent() {
+        let r = lookup_by_strings(EngineFamily::B58, "anything", "000030765A3205").unwrap();
         assert_eq!(r.memory_map.flash_size, 0x91_0000);
     }
 

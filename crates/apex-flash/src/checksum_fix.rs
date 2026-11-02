@@ -1,6 +1,8 @@
 use apex_common::checksum::{
-    fix_bosch10_be, fix_bosch10_le, parse_ercosek, pflash_to_offset, ChecksumAlgorithm,
+    fix_bosch10_be, fix_bosch10_le, fix_sgbm_block_crc, parse_ercosek, pflash_to_offset,
+    ChecksumAlgorithm, SgbmBlockCrc,
 };
+use apex_common::CanaryError;
 
 /// Fix all ERCOSEK/Bosch10 checksums in the given calibration buffer.
 ///
@@ -90,6 +92,25 @@ pub fn fix_checksums(data: &mut [u8], big_endian: bool, cal_start: u32) -> usize
     }
 
     fixed
+}
+
+/// Recompute the SGBM CRC-32 trailer of an MG1CS003 (MPC5777M) calibration
+/// buffer.
+///
+/// `data` must hold the whole DST block, starting at flash offset
+/// `cal_start`. Fails if no SGBM block header is found there — on this ECU
+/// that means the buffer is not a calibration block and must not be flashed.
+pub fn fix_sgbm_calibration_crc(
+    data: &mut [u8],
+    cal_start: u32,
+) -> Result<SgbmBlockCrc, CanaryError> {
+    let cal_start = cal_start as usize;
+    fix_sgbm_block_crc(data, cal_start, cal_start).ok_or_else(|| CanaryError::FlashWriteRejected {
+        reason: format!(
+            "no SGBM block header at calibration start 0x{cal_start:X}: cannot set the \
+             MG1CS003 (MPC5777M) calibration CRC, refusing to flash"
+        ),
+    })
 }
 
 #[cfg(test)]

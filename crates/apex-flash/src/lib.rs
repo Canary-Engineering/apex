@@ -652,8 +652,16 @@ pub async fn flash_ecu<T: Transport>(
     // Without sub-variant detection, fall back to EcuType: MD1 is always LE
     // (TC387), and MG1 defaults to LE (most common; MG1CS003 owners MUST
     // provide stock_backup_firmware for correct detection).
+    // MG1CS003 on MPC5777M has no ERCOSEK records; its DST block is
+    // protected by an SGBM CRC-32 trailer instead. Required whenever the
+    // resolved map or the stock backup says this is that hardware.
+    let mpc5777m_map = map == apex_common::MG1CS003_MPC5777M_MEMORY_MAP;
+    let needs_sgbm_crc = mpc5777m_map
+        || detected_subvariant == Some(apex_common::EcuSubVariant::Mg1cs003);
     let checksum_big_endian = if let Some(sv) = detected_subvariant {
         sv.is_big_endian()
+    } else if mpc5777m_map {
+        true
     } else {
         if matches!(ecu_type, EcuType::Mg1) {
             tracing::warn!(
@@ -664,7 +672,16 @@ pub async fn flash_ecu<T: Transport>(
         }
         false
     };
-    let checksums_fixed = checksum_fix::fix_checksums(&mut tune_data, checksum_big_endian, cal_start);
+    let mut checksums_fixed = checksum_fix::fix_checksums(&mut tune_data, checksum_big_endian, cal_start);
+    if needs_sgbm_crc {
+        let block = checksum_fix::fix_sgbm_calibration_crc(&mut tune_data, cal_start)?;
+        tracing::info!(
+            "SGBM calibration CRC set to 0x{:08X} at 0x{:X}",
+            block.computed,
+            block.crc_slot
+        );
+        checksums_fixed += 1;
+    }
     tracing::info!("Checksum correction: {} checksums fixed", checksums_fixed);
     if checksums_fixed == 0 {
         tracing::warn!("No checksums were corrected — tune data may have invalid checksums");

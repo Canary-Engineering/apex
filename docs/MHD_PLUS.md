@@ -24,6 +24,14 @@ region; per-feature patches then flip enable bytes and write tables.
 - Stock fill shows in compares as enable bytes = `195` (`0xC3`) → `0` after
   MapSwitchBase; 16-bit tables = `50115` (`0xC3C3`).
 
+### 1a. MHD `*_mapswitch.bin` / `MapSwitchBase.bin` and the DST CRC
+
+On a real 440i MHD backup (ROM `00003076501D02`) the `_mapswitch.bin` is the
+stock image with only `0x710000..0x719FFF` changed; the MapSwitchBase
+templates in `BMW-XDFs/B58gen1` behave the same. Neither updates the DST
+block's SGBM CRC-32 (see `BOSCH_CHECKSUMS.md`), so the CRC must be recomputed
+before flashing; `flash_ecu` does this for MG1CS003 (MPC5777M).
+
 ## 2. Map switching (static side — known)
 
 - **4 map slots**: Map 1 (base) + Maps 2/3/4. Every switchable parameter has
@@ -38,7 +46,7 @@ region; per-feature patches then flip enable bytes and write tables.
   | Inhibit Steering Wheel Cruise Controls | `0x7104D0` |
   | Inhibit BC Button Controls | `0x7104D1` |
   | Enable Mapswitch for Perf. Gauge Tables | `0x71065D` |
-  | Codeword for MHD+ Errors (Inhibit Limp) | `0x7E85F4` (4 B) |
+  | Codeword for MHD+ Errors (Inhibit Limp) | `0x7105F4` (4 B, bit flags `Inhibit Limp - MHDxxx`) |
 
 - No new hardware input: the `Inhibit … Controls` bytes repurpose the existing
   steering-wheel cruise stalk and BC button to select/cycle map slots.
@@ -62,8 +70,9 @@ write to the DME's displayed-RPM variable that the KOMBI reads, strobed via
 `Status_tgl_kombi_update_disp`. See the candidate table below.
 
 ## 4. Why it stays driveable
-`Codeword for MHD+ Errors (Inhibit Limp)` (`0x7E85F4`, stock `0xC3C3C3C3`)
-suppresses limp mode for MHD+-origin faults.
+`Codeword for MHD+ Errors (Inhibit Limp)` (`0x7105F4`, stock `0xC3C3C3C3`,
+`0x00000000` after MapSwitchBase) suppresses limp mode for MHD+-origin faults.
+Each `Inhibit Limp - MHDxxx` XDF flag is one bit of this word.
 
 ## 5. Live-adjustment RAM candidates (bench-unconfirmed)
 

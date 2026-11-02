@@ -234,7 +234,7 @@ impl EcuSubVariant {
     /// for the entire ECU family. Prefer this when the sub-variant is known.
     pub fn memory_map(&self) -> EcuMemoryMap {
         match self {
-            Self::Mg1cs003 => MG1_MEMORY_MAP,
+            Self::Mg1cs003 => MG1CS003_MPC5777M_MEMORY_MAP,
             Self::Mg1cs024 => MG1CS024_MEMORY_MAP,
             Self::Mg1cs201 => MG1_MEMORY_MAP, // same flash extent as CS003
             Self::Mevd172 | Self::Mevd1728 => MEVD172_MEMORY_MAP,
@@ -630,6 +630,53 @@ pub const MG1_MEMORY_MAP: EcuMemoryMap = EcuMemoryMap {
     transfer_size: 0x400,  // 1 KB
     erase_required: true,
     sectors: MG1_SECTORS,
+};
+
+/// Total flash extent for MG1CS003 on NXP MPC5777M (B58 Gen1).
+///
+/// Verified from real full-flash dumps (MHD backup of a 2019 440i, ROM
+/// `00003076501D02`) and every B58 Gen1 reference bin in `BMW-XDFs/B58gen1/`:
+/// the image is exactly 7.5 MB and its last SGBM block (DST) ends here.
+pub const MG1CS003_MPC5777M_FLASH_EXTENT: u32 = 0x78_0000;
+
+/// Calibration (DST) start for MG1CS003 on MPC5777M.
+///
+/// SGBM layout seen in every verified dump: BTL `0x000000..0x040000`,
+/// PST `0x040000..0x680000`, DST `0x680000..0x780000`.
+pub const MG1CS003_MPC5777M_CAL_START: u32 = 0x68_0000;
+
+/// MG1CS003 (MPC5777M) memory sectors.
+///
+/// As with the other maps, "Bootloader" is the whole protected region below
+/// `cal_start` — here the SGBM BTL block plus the PST (program) block.
+const MG1CS003_MPC5777M_SECTORS: &[MemorySector] = &[
+    MemorySector {
+        name: "Bootloader",
+        start: 0x00_0000,
+        size: MG1CS003_MPC5777M_CAL_START, // BTL 0x000000..0x040000 + PST 0x040000..0x680000
+        protected: true,
+    },
+    MemorySector {
+        name: "Calibration",
+        start: MG1CS003_MPC5777M_CAL_START,
+        size: MG1CS003_MPC5777M_FLASH_EXTENT - MG1CS003_MPC5777M_CAL_START, // DST, 1 MB
+        protected: false,
+    },
+];
+
+/// MG1CS003 memory map for the NXP MPC5777M (big-endian) hardware.
+///
+/// Unlike [`MG1_MEMORY_MAP`] (the MHD-table extent across all CS003 ROMs),
+/// this matches the actual flash image: 7.5 MB with a fixed 1 MB DST block.
+/// Each SGBM block carries a CRC-32 trailer — see
+/// [`crate::checksum::verify_sgbm_block_crcs`].
+pub const MG1CS003_MPC5777M_MEMORY_MAP: EcuMemoryMap = EcuMemoryMap {
+    flash_start: 0x00_0000,
+    flash_size: MG1CS003_MPC5777M_FLASH_EXTENT,
+    block_size: 0x4000,    // 16 KB
+    transfer_size: 0x400,  // 1 KB
+    erase_required: true,
+    sectors: MG1CS003_MPC5777M_SECTORS,
 };
 
 /// MG1CS024 (B58 Gen2, TC298) memory sectors.

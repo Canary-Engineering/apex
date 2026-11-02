@@ -42,6 +42,7 @@ pub use ecu::{EcuId, EngineFamily, Platform, RomInfo};
 pub use ecu_status::EcuStatus;
 pub use ecu_type::{
     CalStartInfo, CalStartSource, DiagProtocol, EcuMemoryMap, EcuSubVariant, EcuType,
+    MG1CS003_MPC5777M_CAL_START, MG1CS003_MPC5777M_FLASH_EXTENT, MG1CS003_MPC5777M_MEMORY_MAP,
     MG1CS024_MEMORY_MAP, MemorySector, OwnedEcuMemoryMap, PFLASH_BASE, determine_cal_start,
 };
 pub use error::CanaryError;
@@ -79,7 +80,8 @@ pub use vehicle_db::{
 pub use checksum::{
     crc32_ieee, extract_cal_start_from_deadbeef, fix_bosch10_be, fix_bosch10_le,
     fix_offset_for_external_flash, parse_ercosek, parse_tc298_checksums, pflash_to_offset,
-    sum16_le, sum32_be, sum32_le, verify_bosch10_be, verify_bosch10_le, ChecksumAlgorithm,
+    fix_sgbm_block_crc, sgbm_block_crc, sum16_le, sum32_be, sum32_le, verify_bosch10_be,
+    verify_bosch10_le, verify_sgbm_block_crcs, ChecksumAlgorithm, SgbmBlockCrc,
     ChecksumRecord, ChecksumResult, ErcosekAnalysis, FirmwareSegment, SegmentHeader,
     Tc298Analysis, Tc298ChecksumRecord, COMMON_CHECKSUM_MASK, ERCOSEK_SENTINEL, FLAGS_BOOTLOADER,
     FLAGS_CALIBRATION, FLAGS_PROGRAM, SEGMENT_DELIM_A, SEGMENT_DELIM_B,

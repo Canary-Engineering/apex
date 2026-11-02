@@ -132,9 +132,32 @@ For **bootloader read/write operations**, only the actual bootloader binary
 | MSD80/81 | N54 | TC1796 | 8.06 MB | `0x810000` |
 | MEVD17.2 | N55, S55, N13 | TC1797 | 12.25 MB | `0xC40000` |
 | MG1CS003 | B58/B48 Gen1 | MPC5777M or TC298 | 9.06 MB | `0x910000` |
+| MG1CS003 (MPC5777M, dump-verified) | B58 Gen1 | MPC5777M | 7.5 MB | `0x780000` |
 | MG1CS024 | B58 Gen2 | TC298 | 28.25 MB | `0x1C40000` |
 | MG1CS201 | S63 new, B48 Gen2 | TC298 | 9.06 MB | `0x910000` |
 | MD1 | S58 | TC298 | 30.38 MB | `0x1E60000` |
+
+### 3.1 MG1CS003 on MPC5777M — real image layout
+
+**Verification status: CONFIRMED** from a real MHD full backup of a 2019 440i
+(ROM `00003076501D02`) and all 11 bins in `BMW-XDFs/B58gen1` (6 ROMs).
+
+| SGBM block | Flash offset | Size |
+|---|---|---|
+| BTL (bootloader) | `0x000000..0x040000` | 256 KB |
+| PST (program) | `0x040000..0x680000` | 6.25 MB |
+| DST (calibration) | `0x680000..0x780000` | 1 MB |
+
+apex: `MG1CS003_MPC5777M_MEMORY_MAP` (cal_start `0x680000`), used by the ROM DB
+for the ROMs with a reference bin and by `EcuSubVariant::Mg1cs003`. The
+MHD-table `MG1_MEMORY_MAP` (`0x910000`, cal `0x130000`) does not match these
+images and remains only for Gen1 ROMs without a verifying dump.
+
+Same ROM ID does **not** mean the same DST: the 440i backup is
+`…USA-ULEV125…AWD` (`R1C9J8I2BCEEY7`) while the reference
+`00003076501D02_original.bin` is `…EU6…ROW-RWD` (`R1C9J8I2BCJQY8`), ~7 KB apart.
+Build tunes on the car's own backup. Some `*_original.bin` files carry 0x100
+bytes of trailing zero padding (`0x780100`).
 
 ---
 

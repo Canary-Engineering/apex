@@ -14,7 +14,8 @@
 //!
 //! - Extension region: `0x710000`–`0x719FFF` (40 KB)
 //! - Stock fill: `0xC3` (all bytes)
-//! - MapSwitchBase overwrites: `0x710000`–`0x71795B` (30.3 KB)
+//! - MapSwitchBase overwrites the whole region up to `0x719FFF` (seen in the
+//!   `00003076501103` / `00003076501D02` templates and a real MHD backup)
 //! - Key tables placed by the template:
 //!   - `Enable Map Switch` at `0x7104CE`
 //!   - `Active Map Slots` at `0x7104CF`

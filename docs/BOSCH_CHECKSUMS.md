@@ -291,6 +291,28 @@ present in the firmware.
 3. Verifying signature bytes: 0xEF at offsets 0x28000, 0x80000, 0x700000;
    0x70 at offset 0x700100
 
+## MG1CS003 / MPC5777M: SGBM block CRC-32
+
+MPC5777M images have **no** ERCOSEK (`FADECAFE`) records, so `parse_ercosek` /
+`fix_checksums` find nothing on them. Each SGBM block instead carries a CRC-32
+trailer. Header at block start + `0x100` (big-endian):
+
+| Offset | Field |
+|---|---|
+| `+0x00` | magic `0x02000050` BTL / `0x02000060` PST / `0x02000070` DST |
+| `+0x04` | trailer address (SGBM address; flash offset = addr − `0x09000000`) |
+| `+0x08` | next block start (SGBM address; `0` on the last block) |
+
+CRC-32/IEEE (reflected `0xEDB88320`, init/xorout `0xFFFFFFFF`) over
+`[block + 0x100, trailer + 0x518)`, stored big-endian at `trailer + 0x518`
+(DST on B58 Gen1: `0x77FCF8`). A 0x40-byte value follows (likely the
+signature; not verified here).
+
+Verified on BTL, PST and DST of a real 440i MHD backup and every bin in
+`BMW-XDFs/B58gen1`. apex: `checksum::{sgbm_block_crc, verify_sgbm_block_crcs,
+fix_sgbm_block_crc}`; `flash_ecu` recomputes the DST CRC for MG1CS003 and
+**refuses to flash** if the calibration buffer has no SGBM header.
+
 ## BM3 Implementation Architecture
 
 BM3 has three checksum modules:

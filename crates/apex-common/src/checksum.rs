@@ -33,7 +33,6 @@ fn read_u32_le(data: &[u8], offset: usize) -> Option<u32> {
         .map(u32::from_le_bytes)
 }
 
-#[allow(dead_code)]
 fn read_u32_be(data: &[u8], offset: usize) -> Option<u32> {
     data.get(offset..offset + 4)
         .and_then(|s| s.try_into().ok())
@@ -667,6 +666,140 @@ pub fn fix_offset_for_external_flash(address: u32) -> u32 {
     }
 }
 
+// ---------------------------------------------------------------------------
+// SGBM block CRC-32 (MG1CS003 / MPC5777M)
+// ---------------------------------------------------------------------------
+//
+// MPC5777M images carry no ERCOSEK (FADECAFE) records. Instead every SGBM
+// block (BTL, PST, DST) starts with a big-endian header at block + 0x100:
+//
+//   +0x00  block magic   0x020000_50 (BTL) / _60 (PST) / _70 (DST)
+//   +0x04  trailer addr  (SGBM address, 0x09000000-based)
+//   +0x08  next block    (SGBM address of the next block's start; 0 = last)
+//
+// The CRC-32/IEEE of `[block + 0x100, trailer + 0x518)` is stored big-endian
+// at `trailer + 0x518`. Verified on all three blocks of every B58 Gen1 dump in
+// BMW-XDFs/B58gen1 and on a real 440i MHD backup (ROM 00003076501D02).
+
+/// Offset of the SGBM block header from the block start.
+pub const SGBM_BLOCK_HEADER_OFFSET: usize = 0x100;
+
+/// Base of the address space used inside SGBM block headers (flash offset 0).
+pub const SGBM_ADDR_BASE: u32 = 0x0900_0000;
+
+/// Offset of the stored CRC-32 from the block's trailer address.
+pub const SGBM_TRAILER_CRC_OFFSET: usize = 0x518;
+
+/// Mask/value identifying an SGBM block header magic word (`0x020000xx`).
+const SGBM_BLOCK_MAGIC_MASK: u32 = 0xFFFF_FF00;
+const SGBM_BLOCK_MAGIC: u32 = 0x0200_0000;
+
+/// CRC state of one SGBM block.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SgbmBlockCrc {
+    /// Flash offset of the block start.
+    pub block_start: usize,
+    /// Header magic word (`0x02000050` BTL, `…60` PST, `…70` DST).
+    pub magic: u32,
+    /// Flash offset where the CRC range begins (`block_start + 0x100`).
+    pub crc_from: usize,
+    /// Flash offset of the stored CRC (also the exclusive end of the range).
+    pub crc_slot: usize,
+    /// Flash offset of the next block, or `None` for the last block.
+    pub next_block: Option<usize>,
+    /// CRC currently stored in the image.
+    pub stored: u32,
+    /// CRC computed over the block contents.
+    pub computed: u32,
+}
+
+impl SgbmBlockCrc {
+    /// Whether the stored CRC matches the block contents.
+    pub fn is_valid(&self) -> bool {
+        self.stored == self.computed
+    }
+}
+
+/// Read the SGBM block at flash offset `block_start` from `data`, where
+/// `data[0]` sits at flash offset `base_offset` (0 for a full image, the
+/// calibration start for a calibration-only buffer).
+///
+/// Returns `None` if there is no SGBM block header there or its trailer
+/// falls outside `data`.
+pub fn sgbm_block_crc(data: &[u8], base_offset: usize, block_start: usize) -> Option<SgbmBlockCrc> {
+    let to_buf = |flash_off: usize| flash_off.checked_sub(base_offset);
+    let hdr = to_buf(block_start.checked_add(SGBM_BLOCK_HEADER_OFFSET)?)?;
+
+    let magic = read_u32_be(data, hdr)?;
+    if magic & SGBM_BLOCK_MAGIC_MASK != SGBM_BLOCK_MAGIC {
+        return None;
+    }
+    let trailer = read_u32_be(data, hdr + 4)?.checked_sub(SGBM_ADDR_BASE)? as usize;
+    let next = read_u32_be(data, hdr + 8)?;
+
+    let crc_slot = trailer.checked_add(SGBM_TRAILER_CRC_OFFSET)?;
+    let crc_from = block_start + SGBM_BLOCK_HEADER_OFFSET;
+    if crc_slot <= crc_from {
+        return None;
+    }
+    let (buf_from, buf_slot) = (to_buf(crc_from)?, to_buf(crc_slot)?);
+    let stored = read_u32_be(data, buf_slot)?;
+
+    let next_block = match next {
+        0 => None,
+        n => {
+            let n = n.checked_sub(SGBM_ADDR_BASE)? as usize;
+            // The chain must move forward past this block's trailer.
+            if n < crc_slot + 4 {
+                return None;
+            }
+            Some(n)
+        }
+    };
+
+    Some(SgbmBlockCrc {
+        block_start,
+        magic,
+        crc_from,
+        crc_slot,
+        next_block,
+        stored,
+        computed: crc32_ieee(data, buf_from, buf_slot),
+    })
+}
+
+/// Walk the SGBM block chain of a full-flash image starting at offset 0 and
+/// report the CRC state of every block (BTL → PST → DST on MG1CS003).
+///
+/// Returns an empty list when the image has no SGBM block header at 0x100.
+pub fn verify_sgbm_block_crcs(firmware: &[u8]) -> Vec<SgbmBlockCrc> {
+    let mut blocks = Vec::new();
+    let mut start = Some(0usize);
+    while let Some(s) = start {
+        let Some(block) = sgbm_block_crc(firmware, 0, s) else { break };
+        start = block.next_block;
+        blocks.push(block);
+    }
+    blocks
+}
+
+/// Recompute and store the CRC of the SGBM block at flash offset
+/// `block_start` (see [`sgbm_block_crc`] for `base_offset`).
+///
+/// Returns the block state after fixing (`stored == computed`), or `None` if
+/// no SGBM block header was found.
+pub fn fix_sgbm_block_crc(
+    data: &mut [u8],
+    base_offset: usize,
+    block_start: usize,
+) -> Option<SgbmBlockCrc> {
+    let mut block = sgbm_block_crc(data, base_offset, block_start)?;
+    let slot = block.crc_slot - base_offset;
+    data[slot..slot + 4].copy_from_slice(&block.computed.to_be_bytes());
+    block.stored = block.computed;
+    Some(block)
+}
+
 fn find_delimiters(firmware: &[u8]) -> Vec<usize> {
     let needle = [
         SEGMENT_DELIM_A.to_le_bytes(),
@@ -955,5 +1088,71 @@ mod tests {
         assert_eq!(fix_offset_for_external_flash(0x80_0000), 0x20_0000);
         assert_eq!(fix_offset_for_external_flash(0x80_0001), 0x20_0001);
         assert_eq!(fix_offset_for_external_flash(0x90_0000), 0x30_0000);
+    }
+
+    /// Two-block SGBM image: block A at 0x0000 (trailer 0x0800), block B at
+    /// 0x1000 (trailer 0x1800, last). Both CRC slots start zeroed.
+    fn build_sgbm_image() -> Vec<u8> {
+        let mut fw = vec![0u8; 0x2000];
+        let put = |fw: &mut Vec<u8>, off: usize, v: u32| fw[off..off + 4].copy_from_slice(&v.to_be_bytes());
+        put(&mut fw, 0x0100, 0x0200_0050);
+        put(&mut fw, 0x0104, SGBM_ADDR_BASE + 0x0800);
+        put(&mut fw, 0x0108, SGBM_ADDR_BASE + 0x1000);
+        put(&mut fw, 0x1100, 0x0200_0070);
+        put(&mut fw, 0x1104, SGBM_ADDR_BASE + 0x1800);
+        put(&mut fw, 0x1108, 0);
+        for (i, b) in fw[0x200..0x600].iter_mut().enumerate() {
+            *b = i as u8;
+        }
+        for (i, b) in fw[0x1200..0x1500].iter_mut().enumerate() {
+            *b = (i * 7) as u8;
+        }
+        fw
+    }
+
+    #[test]
+    fn sgbm_block_chain_and_fix() {
+        let mut fw = build_sgbm_image();
+        let blocks = verify_sgbm_block_crcs(&fw);
+        assert_eq!(blocks.len(), 2);
+        assert_eq!(blocks[0].crc_slot, 0x0800 + SGBM_TRAILER_CRC_OFFSET);
+        assert_eq!(blocks[0].next_block, Some(0x1000));
+        assert_eq!(blocks[1].next_block, None);
+        assert!(blocks.iter().all(|b| !b.is_valid()));
+
+        for b in &blocks {
+            let fixed = fix_sgbm_block_crc(&mut fw, 0, b.block_start).expect("block");
+            assert!(fixed.is_valid());
+            assert_eq!(fixed.computed, crc32_ieee(&fw, b.crc_from, b.crc_slot));
+        }
+        assert!(verify_sgbm_block_crcs(&fw).iter().all(SgbmBlockCrc::is_valid));
+    }
+
+    #[test]
+    fn sgbm_block_fix_on_calibration_only_buffer() {
+        let full = build_sgbm_image();
+        let mut cal = full[0x1000..].to_vec();
+        let fixed = fix_sgbm_block_crc(&mut cal, 0x1000, 0x1000).expect("block");
+        assert!(fixed.is_valid());
+
+        let mut full_fixed = full.clone();
+        fix_sgbm_block_crc(&mut full_fixed, 0, 0x1000).unwrap();
+        assert_eq!(cal, full_fixed[0x1000..]);
+    }
+
+    #[test]
+    fn sgbm_block_rejects_non_sgbm_data() {
+        assert!(verify_sgbm_block_crcs(&[0u8; 0x2000]).is_empty());
+        assert!(sgbm_block_crc(&[0xC3; 0x2000], 0, 0).is_none());
+
+        // Trailer pointing past the buffer.
+        let mut fw = build_sgbm_image();
+        fw[0x1104..0x1108].copy_from_slice(&(SGBM_ADDR_BASE + 0x4000).to_be_bytes());
+        assert!(sgbm_block_crc(&fw, 0, 0x1000).is_none());
+
+        // Next-block pointer that loops backwards stops the chain.
+        let mut fw = build_sgbm_image();
+        fw[0x0108..0x010C].copy_from_slice(&SGBM_ADDR_BASE.to_be_bytes());
+        assert!(verify_sgbm_block_crcs(&fw).is_empty());
     }
 }

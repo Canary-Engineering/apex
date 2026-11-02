@@ -5,6 +5,29 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### MG1CS003 (MPC5777M) real-dump layout and SGBM CRC-32
+
+From a real 440i MHD full backup (ROM `00003076501D02`) and the
+`BMW-XDFs/B58gen1` reference bins.
+
+- **apex-common**: `MG1CS003_MPC5777M_MEMORY_MAP` — 7.5 MB, DST calibration at
+  `0x680000..0x780000`. `EcuSubVariant::Mg1cs003.memory_map()` and the six
+  Gen1 ROMs with reference bins (`00003076501103`, `00003076501D02`,
+  `000030765A3C06`, `00003081501102`, `00003081501D04`, `00007972000705`) now
+  use it instead of the MHD-table `MG1_MEMORY_MAP` (`0x910000`, cal `0x130000`).
+- **apex-common**: SGBM block CRC-32 — `sgbm_block_crc`,
+  `verify_sgbm_block_crcs`, `fix_sgbm_block_crc`.
+- **apex-flash**: `flash_ecu` recomputes the DST SGBM CRC for MG1CS003 and
+  rejects the flash if the calibration has no SGBM header. Previously no
+  checksum was corrected on these ECUs (warning only).
+- **docs**: MHD+ limp codeword is `0x7105F4` on B58 Gen1 (was `0x7E85F4`);
+  MapSwitchBase fills the whole `0x710000..0x719FFF` region.
+- **tests**: dump-based tests in `apex-common/tests/real_mg1cs003_dump.rs` and
+  `apex-flash/tests/real_mg1cs003_flash.rs` (skip when dumps are absent;
+  `APEX_MHD_BACKUP_DIR`, `APEX_B58GEN1_DIR`).
+
 ## [0.9.4] - 2026-02-20
 
 ### Mobile FFI Integration — Full apex-mobile support
