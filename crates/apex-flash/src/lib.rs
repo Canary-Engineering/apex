@@ -25,6 +25,7 @@ pub mod checksum_fix;
 #[path = "restricted.rs"]
 pub mod dangerous;
 pub mod mapswitch_base;
+pub mod mapswitch_gen;
 pub mod multimap_compose;
 pub mod option_meta;
 pub mod options;

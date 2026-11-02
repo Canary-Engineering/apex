@@ -38,6 +38,10 @@
 //! 2. Validate it matches the expected calibration size.
 //! 3. Overlay it onto the calibration buffer (replacing `0xC3` fill).
 //! 4. Apply per-option patches on top (via `PatchResolver`).
+//!
+//! To build the region from a car's own stock image instead of overlaying a
+//! template made from someone else's calibration, see
+//! [`crate::mapswitch_gen`].
 
 use apex_common::CanaryError;
 

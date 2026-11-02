@@ -32,6 +32,23 @@ templates in `BMW-XDFs/B58gen1` behave the same. Neither updates the DST
 block's SGBM CRC-32 (see `BOSCH_CHECKSUMS.md`), so the CRC must be recomputed
 before flashing; `flash_ecu` does this for MG1CS003 (MPC5777M).
 
+### 1b. What the template contains, and generating it
+
+The XDF names 604 entries covering 40,595 of the 40,960 bytes. Map slots 2–4
+and the FlexFuel variants (FF, FF#2) of timing, WGDC, fuel, load, boost,
+torque-per-gear, burble and cooling tables; antilag, custom WGDC base tables,
+ReFlex, performance gauge and Max Effort tables; ~70 bytes of switches. In
+MapSwitchBase every switch is 0 (feature off), and every slot/FlexFuel
+table ≥ 32 bytes is a byte copy of the car's own stock table.
+
+`mapswitch_gen::MapSwitchRecipe` learns that structure from one stock +
+template pair (XDF table/axis boundaries as units: copy-from-stock or
+literal) and regenerates the region for any stock image of the ROM. On
+`00003076501D02` a recipe learned from the 440i pair reproduces MHD's
+`_mapswitch.bin` exactly; one learned from the older EU/RWD reference pair
+differs only in 300 bytes of burble slot tables, which that template left
+zero and MHD v5.30 seeds from stock.
+
 ## 2. Map switching (static side — known)
 
 - **4 map slots**: Map 1 (base) + Maps 2/3/4. Every switchable parameter has
@@ -100,6 +117,7 @@ Cluster display push path (shared by 3b): `Status_tgl_kombi_disp` `0x50802C23`,
 | Piece | apex | Status |
 |-------|------|--------|
 | Extension-region overlay / MapSwitchBase | `mapswitch_base.rs` | Done |
+| MapSwitchBase generated from the car's own stock | `mapswitch_gen.rs` | Done (one learned recipe per ROM) |
 | Fixed-address toggle patching | `patch.rs` | Done |
 | Control-permission model | `options.rs` | Done |
 | Per-ROM MapSwitchBase templates | runtime file | External data |

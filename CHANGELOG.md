@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### MapSwitchBase generator
+
+- **apex-flash**: `mapswitch_gen` — `MapSwitchRecipe::learn` records which
+  units of the MHD+ region are copies of stock tables and which are literal
+  defaults (from one stock + template pair, XDF boundaries via `xdf_spans`);
+  `generate` rebuilds the region from any stock image of the same ROM, so map
+  slots start from the car's own (possibly tuned) Map 1. Recipes serialize to
+  JSON.
+- **tests**: `apex-flash/tests/real_mapswitch_gen.rs` — reproduces the 440i
+  `_mapswitch.bin` exactly; cross-variant generation from the EU reference
+  pair differs only in burble slot tables (older MHD template).
+
 ### MG1CS003 (MPC5777M) real-dump layout and SGBM CRC-32
 
 From a real 440i MHD full backup (ROM `00003076501D02`) and the
