@@ -95,6 +95,24 @@ Notes:
 - If `tcp/6801` is open, try `enet_scan` against that same IP/port (many WiFi adapters expose ENET/HSFZ).
 - If `tcp/13400` is open, you likely need DoIP (not implemented yet in this repo).
 
+### K-line KWP2000 adapters (FTDI FT232 serial/USB)
+
+Some third-party BMW flashing cables are **FTDI FT232** USB adapters
+(VID `0x0403` / PID `0x6001`) that carry a **KWP2000 / DS2-style K-line** dialog
+rather than CAN/ISO-TP. Framing observed on that link:
+
+- Frame: `[fmt][tgt][src][data...][cksum]`, `fmt = 0x80 | len`, `cksum = 8-bit sum`.
+- DME logical address `0x12`, tester/adapter `0xF1`.
+- Service `0x1A` ReadECUIdentification (local-ids `0x80 / 0x86 / 0x91`) is used for
+  DME identity; positive response = `SID + 0x40`.
+- Over FTDI, bulk IN is prefixed with the 2 FTDI modem-status bytes (`0x01 0x60`);
+  the K-line is half-duplex, so the sender reads its own TX echo back.
+
+This is distinct from the ENET/HSFZ and WiFi paths above and is not yet implemented
+as an `apex-adapter` transport. A black-box RE of one such adapter (including a
+hardware-free virtual-adapter bench over USB/IP) is written up in
+`../dev/MHD_ADAPTER_EMULATION_RE.md`.
+
 ## ISO-TP Helpers (`apex-adapter::isotp`)
 
 The `isotp` module contains:

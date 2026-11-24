@@ -3,3 +3,7 @@
 *.swo
 .DS_Store
 apex.zip
+# graphify: keep the graph artifacts, ignore caches/transients
+graphify-out/cache/
+graphify-out/.graphify_*
+graphify-out/manifest.json
