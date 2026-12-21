@@ -19,8 +19,6 @@
 //! Nothing here emits an ECU write: the gated functions return errors rather than
 //! guessed values, because a wrong TCU checksum can brick the module.
 //!
-//! RE reference: `dev/xHP/XHP_FLASHTOOL_RE.md`.
-//!
 //! ## Shape
 //!
 //! 1. [`transmission::identify_vgs`] — read the module (`VgsgHwNumber`, etc.).

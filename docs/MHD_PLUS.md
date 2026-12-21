@@ -1,9 +1,8 @@
 # MHD+ Features: Map Switching, Cluster Gauge & Live Adjustments
 
 How MHD+ implements its live features, from firmware RE, and how that maps to
-apex. Detailed RE process notes (artifacts, REA sessions) live in the RE
-workspace at `dev/MHD/MHD_PLUS_MAPSWITCH_GAUGE.md`; this is the distilled
-reference for the apex codebase.
+apex. This is the distilled reference for the apex codebase; the detailed RE
+process notes are kept outside this repository.
 
 Evidence: stock vs. `*_MapSwitchBase.bin` DME dumps, XDF (`00003076501103.xdf`,
 B58 Gen1 MG1CS003), XDF bin-compares, and the N55 MEVD17.2 A2L

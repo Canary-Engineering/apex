@@ -1,7 +1,7 @@
 //! Transmission tuning feature model — mirrors the xHP Flashtool function set.
 //!
-//! Each feature below corresponds to a function recovered from xHP
-//! (`dev/xHP/XHP_FLASHTOOL_RE.md` §2). xHP serializes these as protobuf messages
+//! Each feature below corresponds to a function recovered from xHP.
+//! xHP serializes these as protobuf messages
 //! and applies them to the TCU calibration; apex models them as typed structs
 //! that a (future) map-edit layer turns into concrete TCU table writes.
 //!

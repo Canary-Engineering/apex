@@ -2,7 +2,7 @@
 
 Primary documentation for this workspace lives in this `docs/` directory.
 
-Reverse engineering notes and external reference material live in the outer `dev/` folder (sibling to `apex/`). The `apex/` repo avoids vendor/tool naming in code and in-repo docs; use the `dev/` notes when you need that context.
+Reverse engineering notes and external reference material are kept outside this repository.
 
 ## Current Verification Status
 
@@ -39,7 +39,6 @@ Reverse engineering notes and external reference material live in the outer `dev
 - `ADDRESS_MODEL.md`: definitive ECU address model (PFLASH_BASE, UDS logical, XDF offsets)
 - `ECU_MEMORY_MAPS.md`: verified memory map reference with evidence
 - `BOSCH_CHECKSUMS.md`: Bosch ERCOSEK checksum system documentation
-- `RESEARCH_STATUS.md`: master RE status with 13 verified items (including MG1 supplier seed/key) and remaining gaps
 - `CODEBASE_INDEX.md`: workspace inventory + readiness snapshot
 - `ROADMAP.md`: honest assessment of where the project stands
 

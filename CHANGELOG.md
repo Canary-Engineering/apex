@@ -545,8 +545,6 @@ and full test suite validation. Final state: 556 tests, 0 failures, 0 warnings.
   checksum system covering both MEVD17.2 (delimiter-based) and TC298/AURIX
   (fixed-offset) formats, algorithm details, sentinel patterns, and BM3
   implementation architecture.
-- **`docs/RESEARCH_STATUS.md`** — Master research status document with 12
-  verified items, remaining gaps, verification priorities, and RE artifact index.
 
 ### Changed
 

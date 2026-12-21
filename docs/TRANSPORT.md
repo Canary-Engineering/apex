@@ -109,9 +109,7 @@ rather than CAN/ISO-TP. Framing observed on that link:
   the K-line is half-duplex, so the sender reads its own TX echo back.
 
 This is distinct from the ENET/HSFZ and WiFi paths above and is not yet implemented
-as an `apex-adapter` transport. A black-box RE of one such adapter (including a
-hardware-free virtual-adapter bench over USB/IP) is written up in
-`../dev/MHD_ADAPTER_EMULATION_RE.md`.
+as an `apex-adapter` transport.
 
 ## ISO-TP Helpers (`apex-adapter::isotp`)
 

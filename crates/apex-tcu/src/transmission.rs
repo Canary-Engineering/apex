@@ -6,7 +6,7 @@
 //! operation is identifying the connected module so the correct base file and
 //! memory map can be selected.
 //!
-//! RE source: `dev/xHP/XHP_FLASHTOOL_RE.md` (xHP reads `VgsgHwNumber` /
+//! (xHP reads `VgsgHwNumber` /
 //! `EgsModuleInfo`, selects a per-module `TCU_BASE_FILE`).
 
 use apex_common::CanaryError;

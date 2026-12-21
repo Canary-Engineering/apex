@@ -18,8 +18,6 @@
 //! stock-vs-edited pair). [`compute`] therefore still errors for an unmapped
 //! TCU rather than guess — a wrong checksum can brick the module. Once you have
 //! the layout, build a [`RegionLayout`] and use [`apply_region_checksums`].
-//!
-//! See `dev/xHP/XHP_FLASHTOOL_RE.md` and the cloned `gs860-5hp19` toolchain.
 
 use apex_common::CanaryError;
 

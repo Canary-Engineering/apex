@@ -4,7 +4,7 @@
 //! client + FTDI transport. The transport and UDS layers are complete and
 //! reusable; the TCU-specific middle (map edits + checksums) is gated behind
 //! clear errors until the ZF TCU memory maps and checksum algorithm are
-//! recovered. See `dev/xHP/XHP_FLASHTOOL_RE.md` §1 (flash flow) and §3 (gaps).
+//! recovered.
 
 use apex_common::{CanaryError, ProgressCallback, ProgressEvent, ProgressPhase};
 use apex_transport::Transport;
@@ -42,7 +42,7 @@ pub fn apply_tune(_base: &[u8], tune: &TcuTune) -> Result<Vec<u8>, CanaryError> 
     }
     Err(CanaryError::OptionPatchNotImplemented {
         option_name: "TCU map edits — ZF/Aisin table addresses not yet mapped \
-                      (needs TCU dumps; see dev/xHP/XHP_FLASHTOOL_RE.md §3)"
+                      (needs TCU dumps)"
             .into(),
     })
 }
